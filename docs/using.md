@@ -82,7 +82,7 @@ end
 An adapter needs hundreds to thousands of compiled shaders, each in the variants the game uses. They go into one file:
 
 1. **The list.** One line for each variant: the SHA-256 of the SPIR-V, the stage, the colour format, the mask of per-instance attributes, the alpha function, and for mesh
-   shaders 1 if a task shader comes before. A port writes the line when a shader is missing (mkw-pit-stop: `MKW_AGC_MISSING`), or `pdirect_replay --list-shaders` takes it
+   shaders 1 if a task shader comes before. A port writes the line when a shader is missing (mkw-pit-stop: `MKW_PDIRECT_MISSING`), or `pdirect_replay --list-shaders` takes it
    from a capture.
 2. **The SPIR-V.** A folder with `<sha256>.spv` and `<sha256>.res.json`, which says where the shader finds its resources, or a NUP archive of them.
 3. **Compile and pack:**

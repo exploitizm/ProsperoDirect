@@ -1,0 +1,27 @@
+#version 460
+#extension GL_EXT_mesh_shader : require
+// Groups that waste vertices in every way the API allows, for tests/mesh/ngg_run.py, which knows what must come out: gaps between the
+// used vertices, culled triangles, groups with only those, more vertices than a wave has threads. push.only: 0 all this, 1 no gaps.
+layout(push_constant) uniform Push { uint across, down, only, seed; } push;
+layout(local_size_x = SIZE) in;
+layout(triangles, max_vertices = MAXV, max_primitives = MAXP) out;
+layout(location = 0) out vec4 number[];
+uint mix_(uint x) { x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; return x ^ x >> 16; }
+void main() {
+    uint group = gl_WorkGroupID.x + gl_NumWorkGroups.x * (gl_WorkGroupID.y + gl_NumWorkGroups.y * gl_WorkGroupID.z), i = gl_LocalInvocationIndex;
+    uint vertices = MAXV - group % 4u, triangles = MAXP - group % 7u;
+    SetMeshOutputsEXT(vertices, triangles);
+#if MAXV > SIZE || defined(SHIFT)
+    for (uint k = i; k < vertices; k += SIZE) { uint v = vertices - 1u - k; gl_MeshVerticesEXT[v].gl_Position = vec4(v, group, 1.0, 1.0); number[v] = vec4(v * 3u); }
+#else
+    if (i < vertices) gl_MeshVerticesEXT[i].gl_Position = vec4(i, group, 1.0, 1.0), number[i] = vec4(i * 3u);
+#endif
+    for (uint t = i; t < triangles; t += SIZE) {
+        uint h = mix_(t + group * 256u + push.seed);
+        uvec3 v = uvec3(h, h >> 8, h >> 16) % (push.only == 1u ? 8u : vertices);
+        gl_PrimitiveTriangleIndicesEXT[t] = push.only == 1u ? v : v / 3u * 3u;
+#ifdef CULL
+        gl_MeshPrimitivesEXT[t].gl_CullPrimitiveEXT = h >> 30 == 0u || group % 5u == 3u;
+#endif
+    }
+}

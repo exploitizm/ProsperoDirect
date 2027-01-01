@@ -1,0 +1,14 @@
+//@ reg CX_SPI_VS_OUT_CONFIG 0              one parameter export
+//@ reg CX_SPI_SHADER_IDX_FORMAT 0x1
+//@ reg CX_SPI_SHADER_POS_FORMAT 0x4        one position export
+//@ reg CX_PA_CL_VS_OUT_CNTL 0
+//@ reg CX_VGT_PRIMITIVEID_EN 0
+//@ reg CX_VGT_ESGS_RING_ITEMSIZE 1         4 multiplies the vertex index and hung a console
+//@ reg CX_GE_MAX_OUTPUT_PER_SUBGROUP 0x80
+//@ reg CX_GE_NGG_SUBGRP_CNTL 0x1
+//@ reg CX_VGT_GS_MAX_VERT_OUT 0
+//@ reg CX_VGT_GS_ONCHIP_CNTL 0x20040080    128 vertices, 128 primitives
+//@ reg CX_VGT_GS_INSTANCE_CNT 0x4
+//@ reg CX_VGT_SHADER_STAGES_EN 0x02012010  NGG, passthrough, wave64
+//@ reg UC_GE_CNTL 0xf680                   vertices - 5: the GFX10.1 work-around for fully culled subgroups
+//@ reg UC_GE_PC_ALLOC 0x1ff                a quarter of the 1,024 parameter-cache lines

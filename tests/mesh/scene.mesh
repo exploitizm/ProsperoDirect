@@ -1,0 +1,101 @@
+#version 460
+#extension GL_EXT_mesh_shader : require
+#extension GL_GOOGLE_include_directive : require
+#include "scene.glsl"
+#ifndef SIZE
+#define SIZE 32
+#endif
+layout(local_size_x = SIZE) in;
+// WIDE: room for 64 triangles, so a group takes two waves of 32 threads. FAT: 16 outputs and more than 8 KiB of shared memory.
+// IDLE: with WIDE, the second wave has nothing to put out. ROOM: how many triangles a LOOSE group may have; 32 make it one wave.
+// LOOSE=N: always N vertices, however many of them the triangles use, and even if there are no triangles.
+// BIG=N: a group of 32 threads puts out N patches, with MAXV vertices of which the triangles use fewer, and up to MAXP triangles.
+// OWN=N: N patches from 256 threads, each of which puts out one vertex; every triangle has three of its own, so none is unused.
+#ifdef OWN
+layout(triangles, max_vertices = 256, max_primitives = 96) out;
+layout(location = 0) out vec4 color[];
+layout(location = 1) out vec4 more[][5];
+shared uint pile[6144];
+void main() {
+    uint group = gl_WorkGroupID.x + gl_NumWorkGroups.x * (gl_WorkGroupID.y + gl_NumWorkGroups.y * gl_WorkGroupID.z), i = gl_LocalInvocationIndex, n = 0u, first[OWN + 1];
+    for (uint j = 0u; j < OWN; j++) first[j] = n, n += push.only == 0u || keep(group * OWN + j) ? triangles(group * OWN + j) : 0u;
+    first[OWN] = n;
+    for (uint k = i; k < 6144u; k += SIZE) pile[k] = k + group;
+    barrier();
+    SetMeshOutputsEXT(3u * n, n);
+    if (i < 3u * n) {
+        uint t = i / 3u, j = t >= first[1] ? 1u : 0u, p = group * OWN + j, v = triangle(t - first[j])[i % 3u];
+        gl_MeshVerticesEXT[i].gl_Position = corner(p, v), color[i] = tint(p, v) + vec4(pile[(i * 24u + 77u) % 6144u] - (i * 24u + 77u) % 6144u - group);
+        for (uint k = 0u; k < 5u; k++) more[i][k] = vec4(i, k, v, p);
+    }
+    if (i < n) gl_PrimitiveTriangleIndicesEXT[i] = uvec3(3u * i, 3u * i + 1u, 3u * i + 2u);
+}
+#elif defined(BIG)
+layout(triangles, max_vertices = MAXV, max_primitives = MAXP) out;
+layout(location = 0) out vec4 color[];
+layout(location = 1) out vec4 more[][5];
+void main() {
+    uint group = gl_WorkGroupID.x + gl_NumWorkGroups.x * (gl_WorkGroupID.y + gl_NumWorkGroups.y * gl_WorkGroupID.z), i = gl_LocalInvocationIndex, n = 0u, first[BIG + 1];
+    for (uint j = 0u; j < BIG; j++) first[j] = n, n += push.only == 0u || keep(group * BIG + j) ? triangles(group * BIG + j) : 0u;
+    first[BIG] = n;
+    SetMeshOutputsEXT(n == 0u ? 0u : MAXV, n);
+    if (n == 0u) return;
+    for (uint o = i; o < MAXV; o += 32u) {
+        uint j = min(o / 25u, BIG - 1u), p = group * BIG + j;
+        gl_MeshVerticesEXT[o].gl_Position = corner(p, min(o - j * 25u, 24u)), color[o] = tint(p, min(o - j * 25u, 24u));
+        for (uint k = 0u; k < 5u; k++) more[o][k] = vec4(o, k, i, p);
+    }
+    for (uint j = 0u; j < BIG; j++) if (i < first[j + 1u] - first[j]) gl_PrimitiveTriangleIndicesEXT[first[j] + i] = triangle(i) + j * 25u;
+}
+#else
+#ifndef ROOM
+#define ROOM 64
+#endif
+#ifdef LOOSE
+const uint VERTICES = LOOSE;
+layout(triangles, max_vertices = LOOSE, max_primitives = ROOM) out;
+#elif defined(WIDE)
+const uint VERTICES = 25u;
+layout(triangles, max_vertices = 25, max_primitives = 64) out;
+#else
+const uint VERTICES = 25u;
+layout(triangles, max_vertices = 25, max_primitives = 32) out;
+#endif
+layout(location = 0) out vec4 color[];
+#ifdef FAT
+layout(location = 1) out vec4 more[][15];
+shared uint pile[2112];
+#endif
+#ifdef TASK
+struct Payload { uint patches[64]; };
+taskPayloadSharedEXT Payload payload;
+#endif
+void main() {
+    // The number in three dimensions and the grid's size must both be right for this to come out as the same patch.
+    uint group = gl_WorkGroupID.x + gl_NumWorkGroups.x * (gl_WorkGroupID.y + gl_NumWorkGroups.y * gl_WorkGroupID.z);
+#ifdef TASK
+    uint p = payload.patches[group];
+#else
+    uint p = group;
+#endif
+    bool draws = push.only == 0u || keep(p);
+    uint i = gl_LocalInvocationIndex, n = draws ? triangles(p) : 0u;
+#ifdef LOOSE
+    SetMeshOutputsEXT(VERTICES, n);
+    draws = true;
+#elif defined(WIDE) && !defined(IDLE)
+    SetMeshOutputsEXT(draws ? 25u : 0u, n == 32u ? 64u : n);
+    if (n == 32u) gl_PrimitiveTriangleIndicesEXT[i + 32u] = uvec3(i % 25u);      // nothing to see
+#else
+    SetMeshOutputsEXT(draws ? 25u : 0u, n);
+#endif
+#ifdef FAT
+    pile[(i * 66u + p) % 2112u] = p + i;
+    barrier();
+    uint sum = pile[((31u - i) * 66u + p) % 2112u];                           // p + 31 - i
+    if (draws && i < VERTICES) for (uint k = 0u; k < 15u; k++) more[i][k] = vec4(sum, k, i, p);
+#endif
+    if (draws && i < VERTICES) gl_MeshVerticesEXT[i].gl_Position = corner(p, i), color[i] = tint(p, i);
+    if (i < n) gl_PrimitiveTriangleIndicesEXT[i] = triangle(i);
+}
+#endif

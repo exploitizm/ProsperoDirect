@@ -1,0 +1,31 @@
+#version 460
+#extension GL_EXT_mesh_shader : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "scene.glsl"
+layout(local_size_x = 32) in;
+struct Payload { uint patches[64]; };
+taskPayloadSharedEXT Payload payload;
+shared uint count, slots[32];
+void main() {
+    // One group looks at 32 patches and launches a mesh group for each it keeps: none at all for some. Every third group
+    // launches them as a grid of 2 x n or 2 x 1 x n, with a patch that keep() refuses to fill it up.
+    uint group = gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.y, i = gl_LocalInvocationIndex, p = group * 32u + i;
+    if (i == 0u) count = 0u;
+    barrier();
+    slots[i] = p < push.across * push.down && keep(p) ? 1u : 0u;
+    barrier();
+    uint before = 0u, all = 0u, refused = ~0u;
+    for (uint k = 0u; k < 32u; k++) {
+        if (k < i) before += slots[k];
+        all += slots[k];
+        if (slots[k] == 0u && refused == ~0u) refused = group * 32u + k;
+    }
+    if (slots[i] != 0u) payload.patches[before] = p;
+    bool odd = (all & 1u) != 0u, grid = group % 3u != 0u && all > 1u && !(odd && refused == ~0u);
+    if (i == 0u && grid && odd) payload.patches[all] = refused;
+    uint half_ = (all + 1u) / 2u;
+    barrier();
+    EmitMeshTasksEXT(grid ? 2u : all, grid && group % 3u == 1u ? half_ : 1u, grid && group % 3u == 2u ? half_ : 1u);
+}

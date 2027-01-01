@@ -1,0 +1,6 @@
+//@ stage cs
+//@ wave 64
+//@ sgprs 16
+//@ vgprs 8
+//@ threads 64
+//@ user TABLE_RES 0 1

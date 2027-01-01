@@ -1,0 +1,15 @@
+#version 460
+// Each thread adds to its group's word, so that a group too many, too few or in the wrong place shows.
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+layout(push_constant) uniform Push { uint width, height, value; } push;
+layout(set = 0, binding = 0, std430) buffer Out { uint total, words[]; };
+void main() {
+#ifdef COUNT
+    uvec2 size = gl_NumWorkGroups.xy;
+#else
+    uvec2 size = uvec2(push.width, push.height);
+#endif
+    uint group = gl_WorkGroupID.x + size.x * (gl_WorkGroupID.y + size.y * gl_WorkGroupID.z);
+    atomicAdd(total, 1u);
+    atomicAdd(words[group], gl_LocalInvocationIndex + push.value);
+}

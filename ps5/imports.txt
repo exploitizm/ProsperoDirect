@@ -1,0 +1,11 @@
+# What a title built here imports: "module.sprx: names". tools/build_ps5.py makes link stubs from this list, so nothing of
+# anyone's SDK is needed. Names and signatures: docs/research.md; each is used by a title known to run, or has two sources.
+libkernel.sprx: _exit pthread_create pthread_join pthread_mutex_lock pthread_mutex_unlock pthread_cond_wait pthread_cond_signal
+libkernel.sprx: sceKernelAllocateDirectMemory sceKernelReleaseDirectMemory sceKernelAvailableDirectMemorySize sceKernelMapDirectMemory sceKernelMunmap
+libkernel.sprx: sceKernelReserveVirtualRange sceKernelSetPrtAperture
+libkernel.sprx: sceKernelGetDirectMemorySize sceKernelGetPageTableStats sceKernelGetTscFrequency sceKernelUsleep
+libkernel.sprx: sceKernelOpen sceKernelRead sceKernelWrite sceKernelClose sceKernelMkdir sceKernelDebugOutText
+libSceAgc.prx: sceAgcInit sceAgcSuspendPoint sceAgcDcbSetFlip
+libSceAgcDriver.prx: sceAgcDriverSubmitDcb sceAgcDriverSubmitAcb
+libSceVideoOut.sprx: sceVideoOutOpen sceVideoOutSetFlipRate sceVideoOutSetBufferAttribute2 sceVideoOutRegisterBuffers2 sceVideoOutGetFlipStatus
+libSceSystemService.sprx: sceSystemServiceHideSplashScreen

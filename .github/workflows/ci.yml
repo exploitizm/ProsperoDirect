@@ -1,0 +1,45 @@
+# Needs no secrets and no private files. The same commands as in docs/using.md.
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+
+jobs:
+  firewall:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: python3 tools/check_firewall.py --self-test
+      - run: python3 tools/check_firewall.py
+
+  pc:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ninja-build clang llvm libzstd-dev
+      - run: cmake -S . -B build/host -G Ninja -DCMAKE_C_COMPILER=${{ matrix.cc }}
+      - run: cmake --build build/host
+      - run: ctest --test-dir build/host --output-on-failure -j4
+
+  ps5:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ninja-build clang lld llvm
+      - run: python3 tools/build_ps5.py --library
+      - run: python3 tools/build_ps5.py --steps hello
+      - name: The console's image on the PC
+        run: |
+          cmake -S . -B build/rel -G Ninja -DCMAKE_C_COMPILER=clang -DPDIRECT_SANITIZE=OFF
+          cmake --build build/rel
+          ctest --test-dir build/rel --output-on-failure -R '^title'

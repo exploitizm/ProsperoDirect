@@ -1,0 +1,7 @@
+//@ stage cs
+//@ wave 64
+//@ sgprs 32
+//@ vgprs 16
+//@ threads 8 8
+//@ user TABLE_RES 0 1                      T# or V# of the source, then of the target at byte 32
+//@ user PUSH_INLINE 1 9                    source x, y, layer; target x, y, layer; width, height; elements in a row of the buffer

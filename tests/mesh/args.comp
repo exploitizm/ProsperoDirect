@@ -1,0 +1,10 @@
+#version 460
+// Writes the arguments of an indirect call, late: without a barrier the command processor reads the old ones.
+layout(local_size_x = 1) in;
+layout(push_constant) uniform Push { uint x, y, z, spin; } push;
+layout(set = 0, binding = 0, std430) buffer Args { uint args[]; };
+void main() {
+    uint v = 1u;
+    for (uint i = 0u; i < push.spin; i++) v = (v * 1664525u + 1013904223u) | 1u;
+    if (v != 0u) args[0] = push.x, args[1] = push.y, args[2] = push.z;
+}

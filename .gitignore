@@ -1,0 +1,19 @@
+# Build output, captures and shader corpora never enter git (docs/research.md, "Firewall").
+/build/
+/captures/
+/corpus/
+/.deps/
+__pycache__/
+*.o
+*.a
+*.elf
+*.self
+*.bin
+*.spv
+*.agcsh
+*.pdpack
+*.pdpackz
+*.cooked
+*.capture
+*.profdata
+*.profraw

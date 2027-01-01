@@ -28,6 +28,7 @@ belongs to that game: do not publish it.
 
 For [mkw-pit-stop](https://github.com/exploitizm/mkw-pit-stop): `tools/ps5/build_game.py --pdirect <this folder> --library <this folder>/build/ps5/lib/libpdirect.a`.
 Its shaders have to be translated with `tools/shaders/translate.py --mesh-own-sizes`, then packed as described below. The game is not part of either project.
+Its [build guide](https://github.com/exploitizm/mkw-pit-stop/blob/feat/agc-backend/docs/ps5/pdirect.md) has every step.
 
 One function of the library is in no header, for ports that have no thread pool of their own:
 
@@ -81,10 +82,18 @@ end
 
 An adapter needs hundreds to thousands of compiled shaders, each in the variants the game uses. They go into one file:
 
-1. **The list.** One line for each variant: the SHA-256 of the SPIR-V, the stage, the colour format, the mask of per-instance attributes, the alpha function, and for mesh
-   shaders 1 if a task shader comes before. A port writes the line when a shader is missing (mkw-pit-stop: `MKW_PDIRECT_MISSING`), or `pdirect_replay --list-shaders` takes it
-   from a capture.
-2. **The SPIR-V.** A folder with `<sha256>.spv` and `<sha256>.res.json`, which says where the shader finds its resources, or a NUP archive of them.
+1. **The SPIR-V.** A folder with `<key>.spv` and `<key>.res.json`, which says where the shader finds its resources, or a NUP archive of them. The key is 64 hexadecimal
+   digits that the port can work out again when the game binds the program, such as a SHA-256 of the game's own program. It is not a hash of the `.spv` file.
+2. **The list.** One line for each variant: the key, the stage, the colour format, the mask of per-instance attributes, the alpha function, and for mesh shaders 1 if a task
+   shader comes before. This makes the first one from the shaders themselves:
+
+   ```bash
+   python3 tools/replay/list_shaders.py spirv/ list.txt --rates 0x3f,0xcf
+   ```
+
+   `--rates` names the sets of per-instance vertex attributes the game uses; without it, instanced draws are missing at first. The list is a start: target formats and alpha
+   tests are the game's state, which no shader names. A port writes down each line it asked for in vain (mkw-pit-stop: `MKW_PDIRECT_MISSING`), in the same form, and
+   `pdirect_replay --list-shaders` takes them from a capture.
 3. **Compile and pack:**
 
    ```bash
@@ -114,7 +123,7 @@ pictures come from the console step `replay`. Captures contain a game's data: th
 cmake -S . -B build/host -G Ninja && cmake --build build/host && ctest --test-dir build/host --output-on-failure -j4
 ```
 
-A fresh checkout has 36 tests. Others appear at the next `cmake` run, once their files exist:
+A fresh checkout has 37 tests. Others appear at the next `cmake` run, once their files exist:
 
 | Made with | Tests |
 |---|---|

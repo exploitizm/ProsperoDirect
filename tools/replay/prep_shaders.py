@@ -154,7 +154,7 @@ def main() -> int:
         ir = int(p[3], 0)
         af = int(p[4], 0)
         ht = int(p[5], 0) if len(p) > 5 else 0
-        k = (key, stage, cf, ir, af)
+        k = (key, stage, cf, ir, af, ht if stage == "mesh" else 0)
         if k in seen:
             continue
         seen.add(k)

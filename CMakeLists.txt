@@ -132,6 +132,8 @@ add_test(NAME pdpack COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/too
 set_tests_properties(pdpack PROPERTIES SKIP_RETURN_CODE 77)
 add_test(NAME list_shaders COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/tools/test_list_shaders.py)
 set_tests_properties(list_shaders PROPERTIES SKIP_RETURN_CODE 77)
+add_test(NAME prep_shaders COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/tools/test_prep_shaders.py)
+set_tests_properties(prep_shaders PROPERTIES SKIP_RETURN_CODE 77)
 add_test(NAME firewall COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/check_firewall.py)
 add_test(NAME isa_check_planted COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/tools/test_isa_check.py)
 set_tests_properties(isa_check_planted PROPERTIES SKIP_RETURN_CODE 77)

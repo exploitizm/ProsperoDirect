@@ -107,7 +107,23 @@ An adapter needs hundreds to thousands of compiled shaders, each in the variants
    python3 tools/pdpack.py compress all.pdpack game.pdpackz
    ```
 
+With `--work DIR --resume`, `prep_shaders.py` keeps what it compiled: a run that was stopped goes on where it was, and a longer list compiles only what is new.
+
 `python3 tools/pdpack.py info FILE` shows what is in a pack. The formats are described at the top of [tools/pdpack.py](../tools/pdpack.py).
+
+### A compiler to pass on
+
+A port whose players build their own pack needs `pdirect-cc` on their PCs, where there is no Mesa, compiler or LLVM:
+
+```bash
+python3 tools/shaderc/build.py --portable linux --zig /path/to/zig -j 4       # build/shaderc/linux/pdirect-cc
+python3 tools/shaderc/build.py --portable windows --zig /path/to/zig -j 4     # build/shaderc/windows/pdirect-cc.exe
+```
+
+[Zig](https://ziglang.org/download/) 0.17 cross-compiles both on Linux. Each is one file that needs only the system's own libraries: glibc 2.28 or newer, or 64-bit
+Windows 10 or newer. With it go `list_shaders.py`, `prep_shaders.py --compiler FILE --no-isa-check` and `pdpack.py`, which need Python 3.14 alone. Without LLVM the
+players' PCs cannot run `isa_check.py`: run it on a pack of your own first, from the same compiler and the same version of the game. Pass on Mesa's licences with
+the compiler ([NOTICES.md](../third_party/NOTICES.md)).
 
 **A pack made from a game's shaders is part of that game.** Make it from your own copy, keep it to yourself, and never add it to an issue or a pull request.
 `tools/check_firewall.py` refuses it.

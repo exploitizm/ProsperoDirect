@@ -5,10 +5,14 @@ verify every output .agcsh with tools/isa_check.py, and pack them into a .pdpack
 Usage:
   python3 tools/replay/prep_shaders.py LIST.txt SPIRV_SOURCE OUT.pdpack [--jobs N] [--work DIR]
   SPIRV_SOURCE may be a directory of <sha256>.spv / <sha256>.res.json files or a NUP v1 archive.
+
+With --work DIR and --resume, shaders that an earlier run left compiled in DIR are taken as they are: a run that was stopped goes on where it was,
+and a new list compiles only what is new. A file counts only if compiler, SPIR-V and every line of its job are the same.
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 from compression import zstd
 import json
 import os
@@ -124,6 +128,16 @@ def attributes_read(agcsh: bytes) -> int:
     return 0
 
 
+def whole(path: Path) -> bool:
+    """A finished .agcsh: one that a stopped run left half written is shorter than its header says."""
+    try:
+        with path.open("rb") as f:
+            magic, major, _, size = struct.unpack("<IHHI", f.read(12))
+        return magic == 0x48534741 and major == 1 and size == path.stat().st_size
+    except (OSError, struct.error):
+        return False
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("list_file", type=Path)
@@ -131,15 +145,21 @@ def main() -> int:
     ap.add_argument("out_pdpack", type=Path)
     ap.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 8)
     ap.add_argument("--work", type=Path, default=None, help="Keep intermediate .spv/.agcsh work dir")
+    ap.add_argument("--resume", action="store_true", help="with --work: take the shaders an earlier run compiled there")
+    ap.add_argument("--compiler", type=Path, default=PDIRECT_CC, help="pdirect-cc (default: the one tools/shaderc/build.py built here)")
+    ap.add_argument("--progress", action="store_true", help='lines "progress DONE ALL" while it compiles')
     ap.add_argument("--unwritten-w", action="store_true", help="w of a vertex output the shader never writes reads 1, not 0 as in a linked Vulkan pipeline")
     ap.add_argument("--cull", action="store_true", help="also compile each vertex shader so that it drops triangles nobody sees")
     ap.add_argument("--no-isa-check", action="store_true")
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args()
 
-    if not PDIRECT_CC.exists():
-        print(f"prep_shaders: missing compiler {PDIRECT_CC}", file=sys.stderr)
+    if args.resume and not args.work:
+        ap.error("--resume needs --work")
+    if not args.compiler.exists():
+        print(f"prep_shaders: missing compiler {args.compiler}", file=sys.stderr)
         return 1
+    compiler_id = hashlib.sha256(args.compiler.read_bytes()).digest()
 
     # Load requested variants
     reqs: list[tuple[str, str, int, int, int, int, int]] = []
@@ -189,15 +209,18 @@ def main() -> int:
         spv_dir.mkdir(exist_ok=True)
         out_dir.mkdir(exist_ok=True)
 
-        spv_cache: dict[str, Path] = {}
+        spv_cache: dict[str, str] = {}
+        spv_sum: dict[str, bytes] = {}
         res_cache: dict[str, dict] = {}
         task_payload_cache: dict[str, bool] = {}
 
         jobs_lines: list[str] = []
+        made: set[Path] = set()
+        reused = 0
         meta_rows = []
         missing = 0
 
-        for idx, (key, stage, cf, ir, af, ht, cull) in enumerate(reqs):
+        for key, stage, cf, ir, af, ht, cull in reqs:
             if key not in res_cache:
                 spv_b = loader(f"{key}.spv")
                 res_b = loader(f"{key}.res.json")
@@ -207,18 +230,16 @@ def main() -> int:
                     continue
                 spv_p = spv_dir / f"{key}.spv"
                 spv_p.write_bytes(spv_b)
-                spv_cache[key] = spv_p
+                spv_cache[key] = spv_p.relative_to(work).as_posix()
+                spv_sum[key] = hashlib.sha256(spv_b).digest()
                 res_cache[key] = json.loads(res_b)
                 task_payload_cache[key] = spv_uses_task_payload(spv_b)
 
             res = res_cache[key]
-            out_p = out_dir / f"{idx:04d}_{key[:12]}_{stage}_cf{cf:x}_ir{ir:x}_af{af}.agcsh"
             mesh_has_task = 1 if (stage == "mesh" and ht) else 0
 
             # Build pdirect-cc job
             lines = [
-                f"in {spv_cache[key]}",
-                f"out {out_p}",
                 f"stage {stage}",
                 "bind 0 0 const 21",
             ]
@@ -243,8 +264,18 @@ def main() -> int:
                 lines.append("task 1")
             if stage == "mesh" and res.get("mesh_compact"):
                 lines.append("compact 1")
-            lines.append("end")
-            jobs_lines.append("\n".join(lines))
+            # The name says what the file was made from. Paths are relative to the work folder, where the compiler runs: a home folder with
+            # letters outside the system's code page does not open by its full path on Windows.
+            made_from = hashlib.sha256(compiler_id + spv_sum[key] + "\n".join(lines).encode()).hexdigest()
+            out_p = out_dir / f"{key[:12]}_{stage}_cf{cf:x}_ir{ir:x}_{made_from[:32]}.agcsh"
+            if out_p in made:
+                pass                                              # the same job for another alpha function
+            elif args.resume and whole(out_p):
+                reused += 1
+            else:
+                out_p.unlink(missing_ok=True)
+                jobs_lines.append("\n".join([f"in {spv_cache[key]}", f"out {out_p.relative_to(work).as_posix()}", *lines, "end"]))
+            made.add(out_p)
 
             storages = [
                 (int(s["binding"]), int(s["cb_slot"]), 1 if (int(s.get("flags", 0)) & 1) else 0, int(s["cb_offset"]) * 4)
@@ -257,21 +288,24 @@ def main() -> int:
             print(f"prep_shaders: {missing} requested shaders not found in {args.spirv_source}", file=sys.stderr)
             return 1
 
-        job_file = work / "jobs.txt"
-        job_file.write_text("\n".join(jobs_lines) + "\n")
-        cmd = [str(PDIRECT_CC), "-j", str(args.jobs)]
-        if args.verbose:
-            cmd.append("-v")
-        cmd.append(str(job_file))
-        print(f"prep_shaders: compiling {len(meta_rows)} shader variants with pdirect-cc -j {args.jobs} ...")
-        r = subprocess.run(cmd, text=True)
-        if r.returncode != 0:
-            print(f"prep_shaders: pdirect-cc failed with rc={r.returncode}", file=sys.stderr)
-            return r.returncode
+        if jobs_lines:
+            job_file = work / "jobs.txt"
+            job_file.write_text("\n".join(jobs_lines) + "\n", encoding="utf-8", newline="\n")
+            cmd = [str(args.compiler.resolve()), "-j", str(args.jobs)]
+            if args.verbose:
+                cmd.append("-v")
+            if args.progress:
+                cmd.append("--progress")
+            cmd.append(job_file.name)
+            print(f"prep_shaders: compiling {len(jobs_lines)} shader variants with pdirect-cc -j {args.jobs}, {reused} are there already ...", flush=True)
+            r = subprocess.run(cmd, text=True, cwd=work)
+            if r.returncode != 0:
+                print(f"prep_shaders: pdirect-cc failed with rc={r.returncode}", file=sys.stderr)
+                return 1
 
         if not args.no_isa_check and ISA_CHECK.exists():
             print(f"prep_shaders: running {ISA_CHECK.name} on {out_dir} ...")
-            ir_chk = subprocess.run([sys.executable, str(ISA_CHECK), str(out_dir)], text=True)
+            ir_chk = subprocess.run([sys.executable, str(ISA_CHECK), "-j", str(args.jobs), str(out_dir)], text=True)
             if ir_chk.returncode != 0:
                 print("prep_shaders: isa_check.py FAILED!", file=sys.stderr)
                 return ir_chk.returncode

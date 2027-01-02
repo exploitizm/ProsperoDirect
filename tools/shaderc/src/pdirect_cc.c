@@ -1,7 +1,8 @@
 // pdirect-cc: compiles SPIR-V to .agcsh for the console's GPU with Mesa's NIR passes and ACO.
 //
-//   pdirect-cc [-j THREADS] [-m MIB] [-v] [--keep-unused] JOBS     JOBS is a file, or - for standard input
+//   pdirect-cc [-j THREADS] [-m MIB] [-v] [--progress] [--keep-unused] JOBS     JOBS is a file, or - for standard input
 //
+// --progress: a line "progress DONE ALL" on standard output about every second, and one at the end
 // --keep-unused: mesh shaders also export vertices no triangle uses. Many such groups hang the GPU: for probes only.
 // -m: no further shader is begun while the process holds more than this (default 4096). One shader can need over 1 GiB
 //
@@ -31,11 +32,7 @@
 #include "radv_pipeline.h"
 #include "vk_debug_report.h"
 #include "pdirect_build.h"
-#include <execinfo.h>
-#include <malloc.h>
-#include <pthread.h>
-#include <signal.h>
-#include <unistd.h>
+#include "pdirect_os.h"
 
 const char pdirect_compiler_name[] = "pdirect-cc, Mesa " PDIRECT_BUILD;
 
@@ -427,35 +424,19 @@ static bool parse(FILE *f) {
 }
 
 static _Thread_local const char *current;
-static void crashed(int sig) {
-    void *frames[24];
-    dprintf(2, "pdirect-cc: signal %d in %s\n", sig, current ? current : "set-up");
-    backtrace_symbols_fd(frames, backtrace(frames, 24), 2);
-    _exit(3);
-}
+static uint32_t limit_mib = 4096, running, finished;
 
-static uint32_t limit_mib = 4096, running;
-
-static uint32_t resident_mib(void) {
-    unsigned long total = 0, resident = 0;
-    FILE *f = fopen("/proc/self/statm", "r");
-    if (f) {
-        if (fscanf(f, "%lu %lu", &total, &resident) != 2) resident = 0;
-        fclose(f);
-    }
-    return resident * (sysconf(_SC_PAGESIZE) / 1024) / 1024;
-}
 // A few shaders need a hundred times the memory of the others, and malloc keeps what each thread once had. Without this, 14
 // threads came to hold 12 GiB, and the PC ran out of memory.
 static void wait_for_memory(void) {
-    while (resident_mib() > limit_mib) {
-        malloc_trim(0);
-        if (resident_mib() <= limit_mib || !p_atomic_read(&running)) return;
-        usleep(20000);
+    while (os_resident_mib() > limit_mib) {
+        os_trim();
+        if (os_resident_mib() <= limit_mib || !p_atomic_read(&running)) return;
+        os_sleep_ms(20);
     }
 }
 
-static void *worker(void *unused) {
+static void worker(void) {
     for (uint32_t i; (i = p_atomic_inc_return(&next_job) - 1) < job_count;) {
         wait_for_memory();
         p_atomic_inc(&running);
@@ -463,35 +444,41 @@ static void *worker(void *unused) {
         if (compile(&jobs[i])) *jobs[i].error = 0;
         else if (!*jobs[i].error) strcpy(jobs[i].error, "failed");
         p_atomic_dec(&running);
-        if (resident_mib() > limit_mib / 4) malloc_trim(0);
+        p_atomic_inc(&finished);
+        if (os_resident_mib() > limit_mib / 4) os_trim();
     }
-    return NULL;
 }
+
+static const char *what_runs(void) { return current; }
 
 int main(int argc, char **argv) {
     uint32_t threads = 1, bad = 0;
-    bool verbose = false, keep_unused = false;
+    bool verbose = false, keep_unused = false, progress = false;
     const char *path = NULL;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-j") && i + 1 < argc) threads = atoi(argv[++i]);
         else if (!strcmp(argv[i], "-m") && i + 1 < argc) limit_mib = atoi(argv[++i]);
         else if (!strcmp(argv[i], "-v")) verbose = true;
+        else if (!strcmp(argv[i], "--progress")) progress = true;
         else if (!strcmp(argv[i], "--keep-unused")) keep_unused = true;               // probes only: this can hang the GPU
         else path = argv[i];
     }
-    if (!path || !threads || threads > 256) return fprintf(stderr, "usage: pdirect-cc [-j THREADS] [-m MIB] [-v] [--keep-unused] JOBS\n"), 2;
+    if (!path || !threads || threads > 256) return fprintf(stderr, "usage: pdirect-cc [-j THREADS] [-m MIB] [-v] [--progress] [--keep-unused] JOBS\n"), 2;
     FILE *f = strcmp(path, "-") ? fopen(path, "r") : stdin;
     if (!f || !parse(f)) return fprintf(stderr, "cannot read the jobs in %s\n", path), 2;
-    signal(SIGSEGV, crashed), signal(SIGABRT, crashed), signal(SIGFPE, crashed), signal(SIGILL, crashed), signal(SIGBUS, crashed);
+    os_report_crashes(what_runs);
     glsl_type_singleton_init_or_ref();
     init_compiler();
     ac.mesh_keep_unused = keep_unused;
-    pthread_t t[256];
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, 64 << 20);
-    for (uint32_t i = 0; i < threads; i++) pthread_create(&t[i], &attr, worker, NULL);
-    for (uint32_t i = 0; i < threads; i++) pthread_join(t[i], NULL);
+    OsThread t[256];
+    for (uint32_t i = 0; i < threads; i++)
+        if (!os_thread_start(&t[i], worker, 64 << 20)) return fprintf(stderr, "cannot start thread %u\n", i), 2;
+    for (uint32_t ms = 0; progress && p_atomic_read(&finished) < job_count; ms += 50) {
+        if (ms % 1000 == 0) printf("progress %u %u\n", p_atomic_read(&finished), job_count), fflush(stdout);
+        os_sleep_ms(50);
+    }
+    for (uint32_t i = 0; i < threads; i++) os_thread_join(t[i]);
+    if (progress) printf("progress %u %u\n", job_count, job_count);
     for (uint32_t i = 0; i < job_count; i++) {
         const Job *j = &jobs[i];
         bad += !!*j->error;

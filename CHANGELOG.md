@@ -14,6 +14,7 @@ First public version.
 - `pdirect-cc`: SPIR-V to `.agcsh` 1.0, from Mesa 26.3.3.
 - `tools/build_ps5.py --library`: the library for linking into a title, without an SDK.
 - `tools/replay/list_shaders.py`, `tools/replay/prep_shaders.py`: from a folder of SPIR-V to a list of variants and a compiled pack.
+- `tools/shaderc/build.py --portable linux|windows`: `pdirect-cc` as one file to pass on; `prep_shaders.py --resume` goes on where a stopped run was.
 - `tools/pdpack.py`: looks into, merges and compresses shader packs.
 
 Known limits are in the [README](README.md#limits).

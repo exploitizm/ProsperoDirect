@@ -84,6 +84,7 @@ typedef struct Image {
     uint32_t seen_write, checked;                                        // last CPU write it holds; submission of the last check
     uint8_t bytes;                                                       // of an element here: key.bytes, but BC1's 8 for an ASTC texture without alpha
     uint8_t mirrored, htile_fresh, htile_cleared, released, gpu_wrote, dead, told, back, asleep, direct, unwatched, doubt; uint32_t place, slept_moves, trim_idle;   // direct: no virtual address; gpu_wrote: since the last upload; back: in PdirectNvn2.back; unwatched: see pdirect_nvn2_list_watched
+    uint8_t tries; uint32_t lost_at;                                     // how often in a row texels of its storage did not arrive; the submission of the last time
     PdirectNvn2Tex tex;                                                  // the newest texture object
     PdirectSurface s;
     PdirectMem mem;
@@ -168,7 +169,7 @@ struct PdirectNvn2 {
     PageChunk *page_chunk;
     uint64_t page_made[8192];                                            // a page on its way in
     Image **sparse; uint32_t sparses;
-    struct { Image *image; uint32_t block; } *moved; uint32_t moves, move_cap;
+    struct { Image *image; uint32_t block; } *moved; uint32_t moves, move_cap; int untold;      // untold: sparse pages came or went, and the GPU does not know
     TextureSlot *slot;
     uint64_t *slot_ok;                                                   // submission << 32 | generation of the last good check, apart from the large slots
     PdirectMem heap_t, heap_s;
@@ -307,6 +308,7 @@ PdirectResult nvn2_images_open(PdirectNvn2 *n);
 void nvn2_images_close(PdirectNvn2 *n);
 void nvn2_images_unmap(PdirectNvn2 *n, uint64_t guest, uint64_t size);  // frees the images there; the GPU is done with them
 void nvn2_images_sweep(PdirectNvn2 *n);                                 // frees some of the images that were released long ago
+void nvn2_image_lost(PdirectNvn2 *n, Image *im);                         // texels of its storage did not reach it: read it again in a later submission
 void nvn2_sparse_commit(PdirectNvn2 *n);                                 // before the work that reads the pages is submitted
 int nvn2_elsewhere(PdirectNvn2 *n, uint64_t guest, uint64_t lo, uint64_t hi); // the memory shown at guest was mapped later outside of lo to hi
 void nvn2_leave_older(PdirectNvn2 *n, uint64_t guest, uint64_t size);    // of a sparse image that is new: only the last large mapping of a page counts

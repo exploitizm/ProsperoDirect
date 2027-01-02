@@ -147,7 +147,7 @@ int plat_sparse_unmap(uint64_t va, uint64_t size) {
     if (!in_sparse(va, size) || mmap(sparse + (va - PLAT_SPARSE_BASE), size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) == MAP_FAILED) return 0;
     return host_sparse_mark(va, size, 0, 0), 1;
 }
-int plat_gpu_forget(void) { return __atomic_add_fetch(&age, 1, __ATOMIC_RELAXED), 1; }
+int plat_gpu_forget(void) { return !host_refuse && __atomic_add_fetch(&age, 1, __ATOMIC_RELAXED); }
 
 static void put32(uint64_t gpu, uint32_t v) {
     uint32_t *p = host_cpu(gpu, 4);

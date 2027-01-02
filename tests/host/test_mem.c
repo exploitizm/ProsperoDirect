@@ -38,8 +38,9 @@ static int k_map(void *u, uint64_t size, int low, PdirectMem *out, uint64_t *phy
 }
 static void k_unmap(void *u, PdirectMem *m, uint64_t phys) { (void)u, map_calls++, in_use -= m->size, plat_unmap(m, phys); }
 static int k_sparse_map(void *u, uint64_t va, uint64_t size, uint64_t phys) { (void)u, map_calls++; return plat_sparse_map(va, size, phys); }
-static int k_sparse_unmap(void *u, uint64_t va, uint64_t size) { (void)u, map_calls++; return plat_sparse_unmap(va, size); }
-static int k_forget(void *u) { (void)u, map_calls++; return plat_gpu_forget(); }
+static int unmap_fails, forget_fails;
+static int k_sparse_unmap(void *u, uint64_t va, uint64_t size) { (void)u, map_calls++; return !unmap_fails && plat_sparse_unmap(va, size); }
+static int k_forget(void *u) { (void)u, map_calls++; return !forget_fails && plat_gpu_forget(); }
 static const MemOps OPS = {k_map, k_unmap, k_sparse_map, k_sparse_unmap, k_forget, NULL, NULL};
 
 static Mem *open_mem(const MemConfig *c, void **state) {
@@ -354,6 +355,44 @@ static void sparse_basics(void) {
     close_both(&b, PDIRECT_ERR_MEMORY);
 }
 
+// The system refuses to take pages away, or to make the GPU forget them: their memory stays theirs until it did both.
+static void sparse_refused(void) {
+    enum { K64 = SPARSE_PAGE };
+    Both b = open_both(64 << 20, 0);
+    PdirectMem m, other;
+    uint64_t va;
+    OK(mem_alloc(b.a, PDIRECT_HEAP_MAIN, 8 * K64, K64, &m)), OK(mem_alloc(b.a, PDIRECT_HEAP_MAIN, 8 * K64, K64, &other)), OK(sparse_create(b.s, 4 << 20, &va));
+    memset(m.cpu, 0x33, 8 * K64);
+    CHECK(!*(uint32_t *)host_shader(va, 4), "a missing page");
+    OK(sparse_bind(b.s, va, 4 * K64, &m, 0));
+    forget_fails = 1;
+    CHECK(sparse_commit(b.s) && sparse_commit(b.s), "nobody was told that the GPU remembers");
+    forget_fails = 0;
+    OK(sparse_commit(b.s));
+    CHECK(*(uint32_t *)host_shader(va, 4) == 0x33333333, "the next commit asks again");
+    OK(sparse_unbind(b.s, va, 4 * K64, (PdirectFence){5})), OK(mem_retire(b.a, m, (PdirectFence){5}));
+    for (int way = 0; way < 2; way++) {
+        unmap_fails = !way, forget_fails = way;
+        for (int i = 0; i < 2; i++) CHECK(!sparse_reclaim(b.s, 5 + (uint32_t)i) && !mem_reclaim(b.a, 5 + (uint32_t)i), "way %d: memory the GPU still sees is free", way);
+        CHECK(*(uint32_t *)host_shader(va, 4) == 0x33333333, "way %d: this test needs a GPU that remembers", way);
+        CHECK(sparse_bind(b.s, va, K64, &other, 0) == PDIRECT_ERR_BUSY, "way %d: other memory too early", way);
+        valid(b.a), valid_sparse(b.s);
+    }
+    forget_fails = 0;
+    CHECK(sparse_reclaim(b.s, 7) == 4 && mem_reclaim(b.a, 7) == 1 && !*(uint32_t *)host_shader(va, 4), "free at last");
+    OK(sparse_bind(b.s, va, K64, &other, 0)), OK(sparse_commit(b.s)), valid_sparse(b.s);
+    // A range that goes: nobody gets its addresses before
+    uint64_t again;
+    OK(sparse_destroy(b.s, va, (PdirectFence){9})), OK(mem_retire(b.a, other, (PdirectFence){9}));
+    forget_fails = 1;
+    CHECK(!sparse_reclaim(b.s, 9) && !mem_reclaim(b.a, 9), "the memory of a range");
+    OK(sparse_create(b.s, 4 << 20, &again));
+    CHECK(again != va, "the addresses of a range");
+    forget_fails = 0;
+    CHECK(sparse_reclaim(b.s, 9) == 1 && mem_reclaim(b.a, 9) == 1, "free at last");
+    close_both(&b, PDIRECT_OK);
+}
+
 // ---- many random things ----
 
 typedef struct { PdirectMem m; uint64_t tag; uint32_t fence; } Block;
@@ -607,7 +646,7 @@ int main(int argc, char **argv) {
     const char *what = argc > 1 ? argv[1] : "unit";
     if (argc > 3) seed ^= (uint64_t)atol(argv[2]) * 0xbf58476d1ce4e5b9ull;
     const uint32_t ops = argc > 3 ? (uint32_t)atol(argv[3]) : 100000;
-    if (!strcmp(what, "unit")) ranges(), basics(), split(), split_2mib(), sparse_basics(), sparse_pieces();
+    if (!strcmp(what, "unit")) ranges(), basics(), split(), split_2mib(), sparse_basics(), sparse_refused(), sparse_pieces();
     else if (!strcmp(what, "stress")) stress(ops);
     else if (!strcmp(what, "sparse")) sparse_stress(ops, argc > 2 && atol(argv[2]) % 2 == 0);
     else if (!strcmp(what, "device")) submits(), device();

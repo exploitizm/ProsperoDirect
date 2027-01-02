@@ -47,6 +47,7 @@ int mem_validate(const Mem *a, char *why, size_t n);
 // For sparse: memory with pages bound somewhere cannot be retired, and is not free before the last of them is gone.
 int mem_source(const Mem *a, const PdirectMem *from, uint64_t at, uint64_t size, uint32_t *block, uint64_t *phys);
 void mem_bound(Mem *a, uint32_t block, int by);
+void mem_leaving(Mem *a, uint32_t block, int by);    // pages on their way out: not free before they are gone, whatever its fence says
 void mem_hold(Mem *a, uint32_t block, uint32_t fence);
 
 typedef struct {
@@ -61,7 +62,7 @@ PdirectResult sparse_create(Sparse *m, uint64_t size, uint64_t *va);
 PdirectResult sparse_destroy(Sparse *m, uint64_t va, PdirectFence after);
 PdirectResult sparse_bind(Sparse *m, uint64_t va, uint64_t size, const PdirectMem *from, uint64_t at);
 PdirectResult sparse_unbind(Sparse *m, uint64_t va, uint64_t size, PdirectFence after);
-void sparse_commit(Sparse *m);                       // after binding, before the GPU looks
+PdirectResult sparse_commit(Sparse *m);              // after binding, before the GPU looks. An error: it may still know the old pages; call again
 uint32_t sparse_reclaim(Sparse *m, uint32_t completed);
 void sparse_stats(const Sparse *m, PdirectSparseStats *out);
 int sparse_inside(const Sparse *m, uint64_t gpu, uint64_t size);

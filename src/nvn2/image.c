@@ -242,7 +242,7 @@ static uint64_t block_gpu(const Image *im, uint32_t block) {
 }
 static void commit(PdirectNvn2 *n);
 void nvn2_sparse_commit(PdirectNvn2 *n) {
-    if (!n->moves) return;
+    if (!n->moves && !n->untold) return;
     const uint64_t start = nvn2_now(), waited = n->waited_ns;
     commit(n);
     n->st.page_ns += nvn2_now() - start - (n->waited_ns - waited);
@@ -272,7 +272,8 @@ static void commit(PdirectNvn2 *n) {
         if (gone && !--gone->users && !gone->wanted && n->cfg.drop_pages) drop_page(n, gone);
     }
     n->moves = left, n->leaving = 0;
-    pdirect_sparse_commit(n->d);
+    n->untold = pdirect_sparse_commit(n->d) != PDIRECT_OK;                 // the system refused: again before the next part, or what came shows zeros
+    if (n->untold) nvn2_log_once(n, 0x5003, "the GPU was not told of sparse pages: %s", n->d->error);
 }
 
 static void undo_sparse(PdirectNvn2 *n, Image *im) {                     // what make_sparse had done when it failed; no page is shown yet
@@ -606,11 +607,24 @@ static uint64_t contents(PdirectNvn2 *n, Image *im, const PdirectNvn2Tex *t, int
     n->st.resolve_ns += took, n->st.hash_ns += took, n->st.hashes++, n->st.hash_bytes += h.bytes;
     return sum;
 }
-static void upload(PdirectNvn2 *n, Image *im, const PdirectNvn2FormatMap *f) { // BC1 needs the GPU: its caller sees to that
+// Without memory for the way there an image would stay as it is until the game writes its storage again, which it may never do. So it is
+// in doubt: the next submission that uses it reads all of it again. One that fails time after time is tried less often: each time costs.
+// What the GPU wrote into it since stays.
+void nvn2_image_lost(PdirectNvn2 *n, Image *im) {
+    if (!im->mirrored || im->sparse || im->gpu_wrote) return;
+    if (im->lost_at != n->submission || !im->tries) im->lost_at = n->submission, im->tries = (uint8_t)(im->tries < 255 ? im->tries + 1 : 255);
+    im->doubt = 1, im->contents = 0, keep_parts(im, NULL, 0);
+}
+enum { TRIES = 4 };                                                      // tries in submissions that follow each other
+static int too_early(const PdirectNvn2 *n, const Image *im) {            // to try again; also where this submission got no memory for a texture before
+    return im->tries && (n->stage_failed == n->submission + 1 || (im->tries >= TRIES && n->submission - im->lost_at < AGAIN));
+}
+static int upload(PdirectNvn2 *n, Image *im, const PdirectNvn2FormatMap *f) { // all of it? BC1 needs the GPU: its caller sees to that
     const PdirectNvn2Tex *t = &im->tex;
     const Block b = nvn2_block(t->d.format);
     const uint32_t layers = nvn2_layers(&t->d), levels = t->d.levels ? t->d.levels : 1;
     const uint64_t start = nvn2_now();
+    int whole = 1;
     if (n->host.guest_read) n->host.guest_read(n->host.ctx, t->mem, t->L.size);
     const int astc = nvn2_recodes(n, im, f);
     if (astc || nvn2_takes_rows(n, im, f, &b)) {
@@ -622,41 +636,50 @@ static void upload(PdirectNvn2 *n, Image *im, const PdirectNvn2FormatMap *f) { /
                     uint8_t *in = nvn2_stage(n, bytes, &gpu);
                     const int read = in && nvn2_blocks(n, t, l, im->key.type ? z : layer, 0, 0, w, h, in, gpu);
                     if (read && nvn2_recode(n, im, l, layer + z, 0, 0, w, h, &b, astc ? f->is_srgb : -1, gpu)) continue;
-                    n->st.skipped_ops++;
+                    whole = 0, n->st.skipped_ops++;
                     nvn2_log_once(n, 0xb000000 + (uint64_t)t->d.format, "texels that were not taken over: format 0x%x, %u x %u, level %u: %s", t->d.format, im->key.w, im->key.h, l, !in ? "no staging memory" : !read ? "the storage" : "no job");
                 }
             }
-        n->st.uploads++, n->st.upload_bytes += t->L.size, n->st.resolve_ns += nvn2_now() - start, n->st.upload_ns += nvn2_now() - start;
-        return;
+        goto done;
     }
     if (nvn2_is_linear(&t->d)) {
         const uint32_t stride = nvn2_linear_stride(&t->d), rows = (t->d.height + b.bh - 1) / b.bh;
         uint8_t *in = nvn2_scratch(n, 0, (uint64_t)stride * rows);
-        if (!in || !nvn2_copy_out(&n->mem, t->mem, in, (uint64_t)stride * rows)) return;
         uint32_t pitch = stride;
-        const uint8_t *out = convert(n, f, &b, im->key.block, t->d.width, t->d.height, in, &pitch);
+        if (in && !nvn2_copy_out(&n->mem, t->mem, in, (uint64_t)stride * rows)) return 1;   // no storage: nothing to take over
+        const uint8_t *out = in ? convert(n, f, &b, im->key.block, t->d.width, t->d.height, in, &pitch) : NULL;
         if (out) put_rows(im, 0, 0, out, pitch);
+        else whole = 0;
     } else {
         const uint64_t size = t->L.layer_size;
         uint8_t *in = nvn2_scratch(n, 0, size);
+        whole = in || !size;                                             // a texture without a layout has no storage
         for (uint32_t layer = 0; in && layer < layers; layer++) {
-            if (!nvn2_copy_out(&n->mem, t->mem + layer * size, in, size)) continue;
+            if (!nvn2_copy_out(&n->mem, t->mem + layer * size, in, size)) continue;         // no storage: nothing to take over
             for (uint32_t l = 0; l < levels; l++) {
                 Level lv;
                 if (!nvn2_level(&t->d, &t->L, l, &lv) || lv.offset >= size) break;
                 uint8_t *rows = nvn2_scratch(n, 1, (uint64_t)lv.row_bytes * lv.rows);
                 const uint32_t w = im->key.w >> l ? im->key.w >> l : 1, h = im->key.h >> l ? im->key.h >> l : 1;
+                whole &= rows != NULL;
                 for (uint32_t z = 0; rows && z < lv.slices; z++) {
                     uint32_t pitch = lv.row_bytes;
                     nvn2_untile(&lv, z, in + lv.offset, rows, pitch);
                     const uint8_t *out = convert(n, f, &b, im->key.block, w, h, rows, &pitch);
                     if (out) put_rows(im, l, layer + z, out, pitch);
+                    else whole = 0;
                 }
             }
         }
     }
     nvn2_flush(n, &im->mem);
-    n->st.uploads++, n->st.upload_bytes += t->L.size, n->st.resolve_ns += nvn2_now() - start, n->st.upload_ns += nvn2_now() - start;
+    if (!whole) n->st.skipped_ops++, nvn2_log_once(n, 0xc000000 + (uint64_t)t->d.format, "texels the CPU did not take over: format 0x%x, %u x %u", t->d.format, im->key.w, im->key.h);
+done:
+    n->st.resolve_ns += nvn2_now() - start, n->st.upload_ns += nvn2_now() - start;
+    if (!whole) return nvn2_image_lost(n, im), 0;
+    im->tries = 0;
+    n->st.uploads++, n->st.upload_bytes += t->L.size;
+    return 1;
 }
 
 // ---- images ----
@@ -772,9 +795,10 @@ static Image *create(PdirectNvn2 *n, const PdirectNvn2Tex *t, const ImageKey *k,
             im->htile_fresh = 1;
         }
         if (im->mirrored && n->host.guest_watch) n->host.guest_watch(n->host.ctx, t->mem, t->L.size);
-        if (im->mirrored) im->seen_write = nvn2_last_write(&n->mem, t->mem, t->L.size), im->contents = holds, upload(n, im, f);
-        else if (!later) nvn2_flush(n, &im->mem);
-        else if (im->s.htile_bytes) nvn2_flush(n, &(PdirectMem){im->mem.cpu + im->s.htile_offset, im->mem.gpu + im->s.htile_offset, im->s.htile_bytes});
+        if (im->mirrored) im->seen_write = nvn2_last_write(&n->mem, t->mem, t->L.size), im->contents = holds;
+        if (im->mirrored && !upload(n, im, f) && filled && !nvn2_zero_later(n, im)) memset(im->mem.cpu, 0, im->s.bytes), nvn2_flush(n, &im->mem);   // not what lay in this memory before
+        if (!im->mirrored && !later) nvn2_flush(n, &im->mem);
+        else if (!im->mirrored && im->s.htile_bytes) nvn2_flush(n, &(PdirectMem){im->mem.cpu + im->s.htile_offset, im->mem.gpu + im->s.htile_offset, im->s.htile_bytes});
     }
     im->next = n->image[bucket(n, k)], n->image[bucket(n, k)] = im;
     if (!im->mirrored && !k->sparse) {
@@ -810,7 +834,7 @@ Image *nvn2_image(PdirectNvn2 *n, const PdirectNvn2Tex *t) {
     im->checked = n->submission, im->released = 0;
     if (im->dead) im->dead = 0, n->placed[im->place - 1].dead = 0;
     if (im->asleep) im->asleep = 0, nvn2_sparse_moved(n, im->key.addr, (uint64_t)im->sparse->stride * im->key.d * GUEST_PAGE);
-    if (im->mirrored) {
+    if (im->mirrored && !too_early(n, im)) {
         // The CPU wrote after what the image holds. No waiting: a game writes to a texture's storage when the GPU has read it, and
         // what it did not write comes out as it was.
         const uint32_t seen = im->seen_write;
@@ -838,7 +862,7 @@ Image *nvn2_image(PdirectNvn2 *n, const PdirectNvn2Tex *t) {
     return im;
 }
 void nvn2_image_gpu_wrote(PdirectNvn2 *n, Image *i) {                    // from now on only a later CPU write brings the storage back
-    i->htile_fresh = 0, i->gpu_wrote = 1, i->doubt = 0;
+    i->htile_fresh = 0, i->gpu_wrote = 1, i->doubt = 0, i->tries = 0;
     if (!i->mirrored && i->wrote != n->submission) i->wrote = n->submission, bury(n, i);
     if (i->mirrored) {
         const uint32_t last = nvn2_last_write(&n->mem, i->tex.mem, i->tex.L.size);

@@ -5,19 +5,20 @@
 //
 // The GPU keeps what it learned about a page, missing or not, until it is told to forget: neither mapping nor unmapping does that
 // (docs/hardware-findings.md, PRT). So a batch of binds ends with sparse_commit, and memory of removed pages is free only after that.
+// The system can refuse either. Then the pages stay where they are, with their memory and addresses, until a later call succeeds.
 #include "mem.h"
 
 #include <stdio.h>
 
 #include "va.h"
 
-enum { MISSING, SHOWN, LEAVING, PAGES_PER_UNIT = MEM_UNIT / SPARSE_PAGE, NO_SLOT = 0x1fffffff };
+enum { MISSING, SHOWN, LEAVING, GONE, PAGES_PER_UNIT = MEM_UNIT / SPARSE_PAGE, NO_SLOT = 0x1fffffff };
 
 typedef struct {
     uint32_t phys;                                   // in pages
     uint32_t block;                                  // of the memory, for mem_bound and mem_hold
     uint32_t fence;                                  // the newest it ever waited for, while `held`: coming back does not shorten that
-    uint32_t state : 2, held : 1, slot : 29;         // slot: in leaving[]
+    uint32_t state : 2, held : 1, slot : 29;         // slot: in leaving[], where a page is LEAVING and, once unmapped, GONE until the GPU forgot it
 } Page;
 typedef struct { uint32_t page, fence; } Leaving;
 typedef struct { uint64_t va, size; uint32_t shown, leaving, fence; uint8_t used, dying; } Range;
@@ -31,7 +32,7 @@ struct Sparse {
     uint16_t *owner;                                 // range + 1 of each 2 MiB
     Range *ranges;
     Leaving *leaving;
-    uint32_t max_ranges, max_leaving, leaving_count, oldest, dying;
+    uint32_t max_ranges, max_leaving, leaving_count, oldest, dying, gone;
     uint32_t shown, units, peak_shown, peak_units;
     uint64_t map_calls, unmap_calls, returned, commits;
     int changed;                                     // since the GPU was last told to forget
@@ -105,12 +106,12 @@ PdirectResult sparse_bind(Sparse *m, uint64_t va, uint64_t size, const PdirectMe
     Page *p = &m->pages[page_of(m, va)];
     const uint32_t n = (uint32_t)(size / SPARSE_PAGE), first = (uint32_t)(phys / SPARSE_PAGE);
     for (uint32_t i = 0; i < n; i++)
-        if (p[i].state != MISSING && p[i].phys != first + i) return PDIRECT_ERR_BUSY;
+        if (p[i].state == GONE || (p[i].state != MISSING && p[i].phys != first + i)) return PDIRECT_ERR_BUSY;
     for (uint32_t i = 0, run; i < n; i += run) {
         run = 1;
         if (p[i].state == SHOWN) continue;
         if (p[i].state == LEAVING) {
-            drop_slot(m, p[i].slot);
+            drop_slot(m, p[i].slot), mem_leaving(m->mem, block, -1);
             r->leaving--, m->returned++;
         } else {
             while (i + run < n && p[i + run].state == MISSING) run++;
@@ -130,11 +131,34 @@ PdirectResult sparse_bind(Sparse *m, uint64_t va, uint64_t size, const PdirectMe
     return PDIRECT_OK;
 }
 
-void sparse_commit(Sparse *m) {
-    if (!m->changed) return;
-    m->ops.gpu_forget(m->ops.user);
-    m->changed = 0, m->commits++;
+static void missing(Sparse *m, uint32_t i) {
+    mem_leaving(m->mem, m->pages[i].block, -1);
+    m->pages[i] = (Page){.slot = NO_SLOT};
+    if (!--m->in_unit[i / PAGES_PER_UNIT]) m->units--;
 }
+static uint32_t settle(Sparse *m) {                  // the GPU forgot the pages that are GONE: how many
+    uint32_t total = 0, oldest = 0;
+    int any = 0;
+    for (uint32_t i = 0; i < m->leaving_count;) {
+        const Leaving l = m->leaving[i];
+        if (m->pages[l.page].state == GONE) {
+            drop_slot(m, i), range_at(m, va_of(m, l.page))->leaving--, missing(m, l.page), total++;
+            continue;
+        }
+        if (!any || !reached(l.fence, oldest)) oldest = l.fence, any = 1;
+        i++;
+    }
+    m->oldest = oldest, m->gone = 0;
+    return total;
+}
+static PdirectResult commit(Sparse *m, uint32_t *settled) {
+    if (!m->changed) return PDIRECT_OK;
+    if (!m->ops.gpu_forget(m->ops.user)) return PDIRECT_ERR_PLATFORM;
+    m->changed = 0, m->commits++;
+    if (m->gone) *settled = settle(m);
+    return PDIRECT_OK;
+}
+PdirectResult sparse_commit(Sparse *m) { uint32_t unused; return commit(m, &unused); }
 
 static PdirectResult unbind(Sparse *m, Range *r, uint64_t va, uint64_t size, uint32_t after) {
     const uint32_t first = page_of(m, va), n = (uint32_t)(size / SPARSE_PAGE);
@@ -143,7 +167,7 @@ static PdirectResult unbind(Sparse *m, Range *r, uint64_t va, uint64_t size, uin
     if (more > m->max_leaving - m->leaving_count) return PDIRECT_ERR_MEMORY;
     for (uint32_t i = first; i < first + n; i++) {
         Page *p = &m->pages[i];
-        if (p->state == MISSING) continue;
+        if (p->state == MISSING || p->state == GONE) continue;
         if (!p->held || !reached(p->fence, after)) p->fence = after, p->held = 1;
         mem_hold(m->mem, p->block, p->fence);
         if (p->state == LEAVING) {
@@ -153,7 +177,7 @@ static PdirectResult unbind(Sparse *m, Range *r, uint64_t va, uint64_t size, uin
         if (!m->leaving_count || !reached(p->fence, m->oldest)) m->oldest = p->fence;
         p->state = LEAVING, p->slot = m->leaving_count & NO_SLOT;
         m->leaving[m->leaving_count++] = (Leaving){i, p->fence};
-        mem_bound(m->mem, p->block, -1);
+        mem_bound(m->mem, p->block, -1), mem_leaving(m->mem, p->block, 1);
         m->shown--, r->shown--, r->leaving++;
     }
     return PDIRECT_OK;
@@ -183,38 +207,29 @@ static void sort(uint32_t *v, uint32_t n) {          // Shell's; mostly sorted a
         }
 }
 
-static void remove_pages(Sparse *m, uint32_t first, uint32_t n) {
-    m->unmap_calls++, m->changed = 1;
-    m->ops.sparse_unmap(m->ops.user, va_of(m, first), (uint64_t)n * SPARSE_PAGE);
-    for (uint32_t i = first; i < first + n; i++) {
-        m->pages[i] = (Page){.slot = NO_SLOT};
-        if (!--m->in_unit[i / PAGES_PER_UNIT]) m->units--;
-    }
+static int unmap(Sparse *m, uint32_t first, uint32_t n) {
+    m->unmap_calls++, m->changed = 1;                // also when it fails: it may have been done in part
+    return m->ops.sparse_unmap(m->ops.user, va_of(m, first), (uint64_t)n * SPARSE_PAGE);
 }
 
 uint32_t sparse_reclaim(Sparse *m, uint32_t completed) {
     uint32_t total = 0;
-    while (m->leaving_count && reached(completed, m->oldest)) {
-        uint32_t ready[1024], n = 0, oldest = 0;
-        int more = 0, any = 0;
-        for (uint32_t i = 0; i < m->leaving_count;) {
-            const Leaving l = m->leaving[i];
-            if (reached(completed, l.fence) && n < 1024) { ready[n++] = l.page, drop_slot(m, i); continue; }
-            more |= reached(completed, l.fence);
-            if (!any || !reached(l.fence, oldest)) oldest = l.fence, any = 1;
-            i++;
+    for (uint32_t at = 0; m->leaving_count && reached(completed, m->oldest) && at < m->leaving_count;) {
+        uint32_t ready[1024], n = 0;
+        for (; at < m->leaving_count && n < 1024; at++) {
+            const Leaving l = m->leaving[at];
+            if (reached(completed, l.fence) && m->pages[l.page].state == LEAVING) ready[n++] = l.page;
         }
-        m->oldest = oldest;
         sort(ready, n);
         for (uint32_t i = 0, run; i < n; i += run) { // neighbours of one range in one call
-            Range *r = range_at(m, va_of(m, ready[i]));
+            const Range *r = range_at(m, va_of(m, ready[i]));
             for (run = 1; i + run < n && ready[i + run] == ready[i] + run && range_at(m, va_of(m, ready[i + run])) == r;) run++;
-            remove_pages(m, ready[i], run);
-            r->leaving -= run, total += run;
+            if (!unmap(m, ready[i], run)) continue;  // it stays, and the next call tries again
+            for (uint32_t k = ready[i]; k < ready[i] + run; k++) m->pages[k].state = GONE;
+            m->gone += run;
         }
-        if (!more) break;
     }
-    if (total) sparse_commit(m);                     // now, before the caller lets anyone else have that memory
+    if (m->gone) commit(m, &total);                  // now: the caller lets others have that memory
     for (uint32_t i = 0; m->dying && i < m->max_ranges; i++) {
         Range *r = &m->ranges[i];
         if (!r->used || !r->dying || r->leaving || !reached(completed, r->fence)) continue;
@@ -232,10 +247,13 @@ void sparse_close(Sparse *m) {
         if (!m->in_unit[i / PAGES_PER_UNIT]) { run = PAGES_PER_UNIT - i % PAGES_PER_UNIT; continue; }
         for (run = 1; m->pages[i].state != MISSING && i + run < pages && m->pages[i + run].state != MISSING;) run++;
         if (m->pages[i].state == MISSING) continue;
-        for (uint32_t k = i; k < i + run; k++) if (m->pages[k].state == SHOWN) mem_bound(m->mem, m->pages[k].block, -1);
-        remove_pages(m, i, run);
+        unmap(m, i, run);
+        for (uint32_t k = i; k < i + run; k++) {
+            if (m->pages[k].state == SHOWN) mem_bound(m->mem, m->pages[k].block, -1), mem_leaving(m->mem, m->pages[k].block, 1);
+            missing(m, k);
+        }
     }
-    sparse_commit(m);
+    if (m->changed) m->ops.gpu_forget(m->ops.user);
 }
 
 void sparse_stats(const Sparse *m, PdirectSparseStats *out) {
@@ -245,13 +263,14 @@ void sparse_stats(const Sparse *m, PdirectSparseStats *out) {
 }
 
 int sparse_validate(const Sparse *m, char *why, size_t cap) {
-    uint32_t shown = 0, leaving = 0, units = 0;
+    uint32_t shown = 0, leaving = 0, units = 0, gone = 0;
     for (uint32_t u = 0; u < m->va.units; u++) {
         uint32_t in = 0;
         for (uint32_t i = u * PAGES_PER_UNIT; i < (u + 1) * PAGES_PER_UNIT; i++) {
             const Page *p = &m->pages[i];
-            shown += p->state == SHOWN, leaving += p->state == LEAVING, in += p->state != MISSING;
-            if (p->state == LEAVING && (p->slot >= m->leaving_count || m->leaving[p->slot].page != i)) return snprintf(why, cap, "page %u: slot %u", i, p->slot), 0;
+            const int waits = p->state == LEAVING || p->state == GONE;
+            shown += p->state == SHOWN, leaving += waits, gone += p->state == GONE, in += p->state != MISSING;
+            if (waits && (p->slot >= m->leaving_count || m->leaving[p->slot].page != i)) return snprintf(why, cap, "page %u: slot %u", i, p->slot), 0;
             if (p->state == LEAVING && !reached(m->leaving[p->slot].fence, m->oldest)) return snprintf(why, cap, "page %u leaves before the oldest", i), 0;
         }
         if (in != m->in_unit[u] || (in && !m->owner[u]) || (m->owner[u] != 0) != va_taken(&m->va, u)) return snprintf(why, cap, "unit %u: %u pages, not %u", u, in, m->in_unit[u]), 0;
@@ -259,6 +278,7 @@ int sparse_validate(const Sparse *m, char *why, size_t cap) {
     }
     uint32_t in_ranges = 0;
     for (uint32_t i = 0; i < m->max_ranges; i++) in_ranges += m->ranges[i].shown + m->ranges[i].leaving;
+    if (gone != m->gone) return snprintf(why, cap, "%u gone, not %u", gone, m->gone), 0;
     if (shown != m->shown || leaving != m->leaving_count || units != m->units || in_ranges != shown + leaving)
         return snprintf(why, cap, "%u shown (%u), %u leaving (%u), %u units (%u), %u in ranges", shown, m->shown, leaving, m->leaving_count, units, m->units, in_ranges), 0;
     return 1;

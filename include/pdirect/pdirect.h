@@ -135,7 +135,7 @@ void pdirect_mem_flush(const PdirectMem *m); // after the CPU wrote what the GPU
 PdirectResult pdirect_sparse_create(PdirectDevice *d, uint64_t size, uint64_t *gpu);
 PdirectResult pdirect_sparse_destroy(PdirectDevice *d, uint64_t gpu, PdirectFence after);
 PdirectResult pdirect_sparse_bind(PdirectDevice *d, uint64_t gpu, uint64_t size, const PdirectMem *from, uint64_t at);
-void pdirect_sparse_commit(PdirectDevice *d);
+PdirectResult pdirect_sparse_commit(PdirectDevice *d);
 PdirectResult pdirect_sparse_unbind(PdirectDevice *d, uint64_t gpu, uint64_t size, PdirectFence after);
 void pdirect_sparse_stats(PdirectDevice *d, PdirectSparseStats *out);
 

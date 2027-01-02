@@ -306,7 +306,10 @@ A variant that is missing is reported; nothing is compiled on the console.
   from the main heap, at several places if wanted. A page with other memory waits for its fence and a poll (`PDIRECT_ERR_BUSY` until then).
 - **Commit.** The GPU remembers old translations until direct memory is released, so `pdirect_sparse_commit` ends a batch of binds
   and removing pages does the same before their memory is free. Binds take effect when they are made, not in queue order as in
-  Vulkan: a frame in flight may already see a new page.
+  Vulkan: a frame in flight may already see a new page. The system can refuse to remove pages or to make the GPU forget them. Then the
+  pages keep their memory and addresses, `pdirect_sparse_commit` returns an error, and the next commit or poll tries again.
+- **A texture that could not be loaded** for want of memory is read again in a later submission that uses it; a new one shows zeros until
+  then. Copies the game asked for are not repeated: they count in `skipped_ops`.
 - **Scratch** is one ring, sized when the device opens for the largest shader in the list and never resized while the GPU
   works.
 - **AMM** stays a probe. Nobody outside a retail game has used it, and the stall it was meant to remove has been traced to

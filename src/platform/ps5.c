@@ -242,8 +242,15 @@ int plat_sparse_unmap(uint64_t va, uint64_t size) {
 }
 // Releasing direct memory is the only call found that does it, mapped before or not: 13 us (docs/hardware-findings.md)
 int plat_gpu_forget(void) {
+    static int64_t kept;                                                 // a page for when there is no memory left: then this one is released
+    static int have;
     int64_t phys = 0;
     int rc = sceKernelAllocateDirectMemory(0, (int64_t)sceKernelGetDirectMemorySize(), PAGE, PAGE, TYPE_WB, &phys);
+    if (rc && have) phys = kept, have = 0, rc = 0;
+    else if (!rc && !have) {
+        kept = phys, have = 1;
+        if (sceKernelAllocateDirectMemory(0, (int64_t)sceKernelGetDirectMemorySize(), PAGE, PAGE, TYPE_WB, &phys)) phys = kept, have = 0;
+    }
     if (!rc) rc = sceKernelReleaseDirectMemory(phys, PAGE);
     return rc ? failed("allocation and release", (uint64_t)phys, PAGE, rc) : 1;
 }

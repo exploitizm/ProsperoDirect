@@ -1173,6 +1173,93 @@ static int test_low_memory(PdirectDevice *d) {
     return 0;
 }
 
+// Texels for which there was no memory come later: the image does not stay as it was until the game writes others. Until then an image
+// that is new shows zeros, not what its memory held before.
+static int refuse_next, error_next;
+static void spoil(void *ctx, uint64_t addr, uint64_t size) { (void)addr, (void)size; if (error_next) error_next = 0, (*(PdirectNvn2 **)ctx)->error = PDIRECT_ERR_MEMORY; if (refuse_next) refuse_next = 0, host_refuse = 1; }
+static int test_upload_starved(PdirectDevice *d) {
+    enum { SIDE = 64, BYTES = SIDE * SIDE * 4, TO = 0x20000 };
+    for (int way = 0; way < 3; way++) {                                  // an image that is there; a new one; one whose batch cannot be recorded
+        Small s;
+        PdirectNvn2Stats was, is;
+        if (small_open(&s, d, (PdirectNvn2Config){.gpu_upload = 1}, &(PdirectNvn2Host){.shader = no_shader, .guest_read = spoil, .ctx = &s.n})) return 1;
+        const PdirectNvn2Tex t = {.d = {.target = PDIRECT_NVN2_TARGET_2D, .format = 0x25, .width = SIDE, .height = SIDE, .depth = 1, .levels = 1, .samples = 1},
+                                  .has_layout = 1, .L = {.size = BYTES, .layer_size = BYTES, .align = 512, .layers = 1, .bpb = 4}, .mem = SMALL_AT, .serial = 9};
+        const PdirectNvn2OpCopyB2t read = {.tex = &t, .r = {.width = SIDE, .height = SIDE, .depth = 1}, .src = SMALL_AT + TO};
+        const uint8_t *const got = s.pool.cpu + TO;
+        memset(s.pool.cpu, 0x11, BYTES);
+        if (way != 1) {
+            PUT(&s, PDIRECT_NVN2_OP_COPY_T2B, read);
+            CHECK(!small_run(&s) && got[0] == 0x11, "way %d: %s", way, d->error);
+        }
+        memset(s.pool.cpu, 0x22, BYTES), pdirect_nvn2_guest_written(s.n, SMALL_AT, BYTES);
+        pdirect_nvn2_stats(s.n, &was);
+        for (int i = 0; i < 2; i++) {                                    // refused twice
+            pdirect_mem_trim(d);
+            memset(s.pool.cpu + TO, 0x77, BYTES);
+            refuse_next = way < 2, error_next = way == 2;
+            PUT(&s, PDIRECT_NVN2_OP_COPY_T2B, read);
+            CHECK(!small_run(&s) == (way < 2), "way %d: %s", way, d->error);
+            host_refuse = 0;
+            pdirect_nvn2_stats(s.n, &is);
+            CHECK(is.skipped_ops > was.skipped_ops, "way %d: nobody was told", way);
+            was = is;
+            if (way < 2) CHECK(got[0] == (way ? 0 : 0x11) && got[BYTES - 1] == got[0], "way %d: without its texels it shows 0x%x", way, got[0]);
+        }
+        PUT(&s, PDIRECT_NVN2_OP_COPY_T2B, read);
+        CHECK(!small_run(&s), "way %d: %s", way, d->error);
+        for (uint32_t i = 0; i < BYTES; i++) CHECK(got[i] == 0x22, "way %d: with memory again it still shows 0x%x at %u", way, got[i], i);
+        pdirect_nvn2_stats(s.n, &was);
+        PUT(&s, PDIRECT_NVN2_OP_COPY_T2B, read);
+        CHECK(!small_run(&s), "way %d: %s", way, d->error);
+        pdirect_nvn2_stats(s.n, &is);
+        CHECK(is.uploads == was.uploads && is.skipped_ops == was.skipped_ops, "way %d: read again without need", way);
+        small_close(&s);
+    }
+    return 0;
+}
+
+// Mapping that fails for want of memory changes nothing.
+void *__real_calloc(size_t n, size_t size);
+void *__wrap_calloc(size_t n, size_t size);
+static int no_calloc;
+void *__wrap_calloc(size_t n, size_t size) { return no_calloc ? NULL : __real_calloc(n, size); }
+static int test_map_refused(PdirectDevice *d) {
+    const uint64_t at = 0x8000000000ull, old = 0x340000000ull, other = 0x350000000ull;
+    Small s;
+    if (small_open(&s, d, (PdirectNvn2Config){0}, &(PdirectNvn2Host){.shader = no_shader})) return 1;
+    CHECK(!pdirect_nvn2_map_virtual(s.n, at, old, 2000ull << 16), "map");
+    const uint32_t changes = s.n->mem.changes;
+    no_calloc = 1;
+    const PdirectResult r = pdirect_nvn2_map_virtual(s.n, at, other, 4000ull << 16);
+    no_calloc = 0;
+    CHECK(r == PDIRECT_ERR_MEMORY, "mapped without memory for it");
+    CHECK(nvn2_physical(&s.n->mem, at) == old && !nvn2_physical(&s.n->mem, at + (3000ull << 16)) && s.n->mem.changes == changes, "half of it was mapped, and nobody was told");
+    CHECK(!pdirect_nvn2_map_virtual(s.n, at, other, 4000ull << 16) && nvn2_physical(&s.n->mem, at + (3999ull << 16)) == other + (3999ull << 16), "the next time");
+    small_close(&s);
+    return 0;
+}
+
+// Sparse pages came, and the GPU could not be told: the next submission tells it, though no page comes or goes.
+static int test_forget_refused(PdirectDevice *d) {
+    Small s;
+    PdirectSparseStats was, is;
+    if (small_open(&s, d, (PdirectNvn2Config){.gpu_upload = 1}, &(PdirectNvn2Host){.shader = no_shader})) return 1;
+    const PdirectNvn2Tex t = {.d = {.target = PDIRECT_NVN2_TARGET_2D, .format = 0x25, .flags = 0x20, .width = 1024, .height = 1024, .depth = 1, .levels = 1, .samples = 1}, .mem = 0x8000000000ull, .serial = 9};
+    CHECK(!pdirect_nvn2_map_virtual(s.n, t.mem, 0x340000000ull, 64ull << 16) && !small_run(&s) && nvn2_image(s.n, &t), "a sparse image: %s", d->error);
+    pdirect_sparse_stats(d, &was);
+    host_refuse = 1;
+    CHECK(!small_run(&s), "submit: %s", d->error);
+    host_refuse = 0;
+    pdirect_sparse_stats(d, &is);
+    CHECK(is.map_calls > was.map_calls && is.commits == was.commits, "%llu commits while the system refuses", (unsigned long long)(is.commits - was.commits));
+    CHECK(!small_run(&s), "submit: %s", d->error);
+    pdirect_sparse_stats(d, &is);
+    CHECK(is.commits == was.commits + 1, "the GPU was never told");
+    small_close(&s);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     PdirectDevice d = {0};
     PdirectConfig cfg = {
@@ -1228,6 +1315,9 @@ int main(int argc, char **argv) {
     bad += test_low_memory(&d);
     bad += test_sparse_starved(&d);
     bad += test_stage_starved(&d);
+    bad += test_upload_starved(&d);
+    bad += test_map_refused(&d);
+    bad += test_forget_refused(&d);
 
     pdirect_close(&d);
     if (!bad) printf("test_nvn2: ALL PASSED\n");

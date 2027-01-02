@@ -36,6 +36,7 @@ typedef struct {
     uint64_t size;                      // allocated/free span in bytes (multiple of 256 for sub-allocs)
     uint64_t req_size;                  // caller's requested size (for exact match on retire & live_bytes accounting)
     uint32_t bound, floor;              // sparse pages that show this block, and the newest fence one of them waited for
+    uint32_t leaving;                   // sparse pages that do not show it any more, but the GPU may still know them
     uint32_t phys_prev, phys_next;      // physical neighbors in the same slab (for O(1) coalescing)
     uint32_t free_prev, free_next;      // intrusive TLSF free-list links (or unused-node free list via free_next)
     uint16_t slab;                      // index into a->slabs[]
@@ -683,7 +684,7 @@ static int try_carve(Mem *a, uint8_t dom, uint32_t idx, uint64_t need, uint64_t 
     b->size = need;
     b->req_size = req_size;
     b->state = BLK_LIVE;
-    b->bound = b->floor = b->has_floor = 0;
+    b->bound = b->floor = b->leaving = b->has_floor = 0;
 
     // Split tail remainder back into the free list.
     if (e_node != BLK_NONE) {
@@ -859,7 +860,7 @@ uint32_t mem_reclaim(Mem *a, uint32_t completed_fence) {
 
     while (i < a->retired_count) {
         RetiredEntry e = a->retired[i];
-        if (fence_reached(completed_fence, e.fence)) {
+        if (fence_reached(completed_fence, e.fence) && !a->blocks[e.block_idx].leaving) {
             a->retired[i] = a->retired[--a->retired_count];
             MemBlock *b = &a->blocks[e.block_idx];
             HeapState *h = &a->doms[a->slabs[b->slab].dom];
@@ -918,6 +919,7 @@ int mem_source(const Mem *a, const PdirectMem *from, uint64_t at, uint64_t size,
     return 1;
 }
 void mem_bound(Mem *a, uint32_t block, int by) { a->blocks[block].bound += (uint32_t)by; }
+void mem_leaving(Mem *a, uint32_t block, int by) { a->blocks[block].leaving += (uint32_t)by; }
 void mem_hold(Mem *a, uint32_t block, uint32_t fence) {
     MemBlock *b = &a->blocks[block];
     if (!b->has_floor || !fence_reached(b->floor, fence)) b->floor = fence, b->has_floor = 1;

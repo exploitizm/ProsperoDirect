@@ -293,7 +293,7 @@ static void leave_older(PdirectNvn2 *n, uint64_t guest, uint64_t physical, uint6
     int left = 0;
     for (uint64_t at = 0; at < size; at += GUEST_PAGE) {
         PageOwner *o = owner_of(m, physical + at);
-        if (!o) return;
+        if (!o) break;                                                    // what left until here still has to be told
         const uint64_t page = (guest + at) >> 16;
         if (o->call && o->page != page && nvn2_same_sparse(n, o->page << 16, guest + at)) {
             VirtualPage *v = &m->vpage[page_at(m, o->page)];
@@ -324,17 +324,20 @@ void nvn2_leave_older(PdirectNvn2 *n, uint64_t guest, uint64_t size) {
 PdirectResult pdirect_nvn2_map_virtual(PdirectNvn2 *n, uint64_t guest, uint64_t physical, uint64_t size) {
     Memory *m = &n->mem;
     if ((guest | size) & 0xffff || physical & 0xfff || !guest) return PDIRECT_ERR_ARGUMENT;
+    const uint64_t most = (m->vpages + size / GUEST_PAGE) * 2;             // room for all comes first: a failure changes nothing
+    if (most > m->vpage_cap) {
+        uint64_t cap = m->vpage_cap ? m->vpage_cap : 4096;
+        while (cap < most) cap *= 2;
+        VirtualPage *old = m->vpage, *v = cap >> 31 ? NULL : calloc(cap, sizeof *v);
+        if (!v) return PDIRECT_ERR_MEMORY;
+        const uint32_t was = m->vpage_cap;
+        m->vpage = v, m->vpage_cap = (uint32_t)cap;
+        for (uint32_t i = 0; i < was; i++)
+            if (old[i].page) v[page_at(m, old[i].page)] = old[i];
+        free(old);
+    }
     if (n->cfg.drop_pages) leave_older(n, guest, physical, size);
     for (uint64_t at = 0; at < size; at += GUEST_PAGE) {
-        if (m->vpages * 2 >= m->vpage_cap) {
-            const uint32_t cap = m->vpage_cap ? m->vpage_cap * 2 : 4096, was = m->vpage_cap;
-            VirtualPage *old = m->vpage, *v = calloc(cap, sizeof *v);
-            if (!v) return PDIRECT_ERR_MEMORY;
-            m->vpage = v, m->vpage_cap = cap;
-            for (uint32_t i = 0; i < was; i++)
-                if (old[i].page) v[page_at(m, old[i].page)] = old[i];
-            free(old);
-        }
         VirtualPage *e = &m->vpage[page_at(m, (guest + at) >> 16)];
         if (!e->page) e->page = (guest + at) >> 16, m->vpages++;
         e->physical = physical ? physical + at : 0, e->call = n->cfg.drop_pages && physical && size >= LARGE ? m->calls : 0;

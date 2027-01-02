@@ -60,20 +60,21 @@ int nvn2_takes_rows(PdirectNvn2 *n, const Image *im, const PdirectNvn2FormatMap 
     return f->kind != PDIRECT_NVN2_FMT_ASTC && f->kind != PDIRECT_NVN2_FMT_RGB3_EXPAND && n->cfg.gpu_upload && n->c && !im->s.htile_bytes && im->key.samples <= 1 && b->bytes == im->bytes && !(b->bytes & (b->bytes - 1)) && b->bytes <= 16 && b->bw == 1u << im->key.block;
 }
 
-static void run(PdirectNvn2 *n, const uint32_t *table, uint32_t words, const uint32_t *push, uint32_t pushes, uint32_t x, uint32_t y) {
+static int run(PdirectNvn2 *n, const uint32_t *table, uint32_t words, const uint32_t *push, uint32_t pushes, uint32_t x, uint32_t y) {
     uint64_t gpu;
     void *t = nvn2_table(n, words * 4, 64, &gpu);
-    if (!t) return;
+    if (!t) return 0;
     memcpy(t, table, words * 4);
     pdirect_set_user(n->c, PDIRECT_STAGE_CS, PDIRECT_US_TABLE_RES, (const uint32_t[]){(uint32_t)gpu}, 1);
     pdirect_set_push(n->c, PDIRECT_STAGE_CS, push, pushes);
     pdirect_dispatch(n->c, x, y, 1);
+    return 1;
 }
 static void lost(PdirectNvn2 *n, const Recode *j) {
-    n->st.skipped_ops++;
+    n->st.skipped_ops++, nvn2_image_lost(n, j->im);
     nvn2_log_once(n, 0xa000000 + j->im->s.desc.format, "texels that did not reach their image: format %u, %u x %u, level %u", j->im->s.desc.format, j->im->key.w, j->im->key.h, j->level);
 }
-static int batch(PdirectNvn2 *n, const Recode *job, uint32_t jobs) {
+static int batch(PdirectNvn2 *n, const Recode *job, uint32_t jobs) {      // 0: none of them can be relied on
     const PdirectCmd *c = NULL;
     int bound = 0;
     for (uint32_t i = 0; i < jobs; i++) {
@@ -84,7 +85,7 @@ static int batch(PdirectNvn2 *n, const Recode *job, uint32_t jobs) {
         uint32_t t[12];
         const uint32_t bx = (j->w + j->bw - 1) / j->bw, by = (j->h + j->bh - 1) / j->bh, texels = (uint32_t)j->bw * j->bh, across = texels <= 64 ? 64 / texels : 1;
         pdirect_buffer_desc(t, j->blocks, 0, bx * by * 16), pdirect_buffer_desc(t + 4, n->rgba.gpu + j->rgba * 4ull, 0, j->w * j->h * 4), pdirect_buffer_desc(t + 8, n->astc_tables.gpu, 0, NVN2_ASTC_TABLES);
-        run(n, t, 12, (const uint32_t[]){j->w, j->h, j->bw, j->bh, bx, j->srgb}, 6, (bx + across - 1) / across, by);
+        if (!run(n, t, 12, (const uint32_t[]){j->w, j->h, j->bw, j->bh, bx, j->srgb}, 6, (bx + across - 1) / across, by)) return 0;
         n->worked = 1;
     }
     if (!nvn2_room(n, 256, 256)) return 0;
@@ -102,7 +103,7 @@ static int batch(PdirectNvn2 *n, const Recode *job, uint32_t jobs) {
             if (c != n->c || bound != which) pdirect_bind_pipeline(n->c, &n->recode[which].p), c = n->c, bound = which;
             pdirect_buffer_desc(t, n->rgba.gpu + j->rgba * 4ull, 0, j->w * j->h * 4);
             if (!pdirect_mip_desc(t + 8, &j->im->s, j->im->gpu, j->level, j->slice, at)) { lost(n, j); continue; }
-            run(n, t, 16, (const uint32_t[]){j->w, j->h, at[0] + j->x / 4, at[1] + j->y / 4, 0}, 5, (j->w + 31) / 32, (j->h + 31) / 32);
+            if (!run(n, t, 16, (const uint32_t[]){j->w, j->h, at[0] + j->x / 4, at[1] + j->y / 4, 0}, 5, (j->w + 31) / 32, (j->h + 31) / 32)) return 0;
         } else {
             c = NULL;
             if (!nvn2_copy_rows(n, j->im, j->level, j->slice, j->x, j->y, j->w, j->h, n->rgba.gpu + j->rgba * 4ull)) lost(n, j);
@@ -128,9 +129,13 @@ static void zero(PdirectNvn2 *n) {                                       // the 
     for (uint32_t i = 0; i < n->jobs; i++) {
         const Recode j = n->job[i];
         if (j.w) { n->job[left++] = j; continue; }
-        if (!nvn2_room(n, 256, 0)) break;
+        const uint64_t bytes = j.im->s.htile_bytes ? j.im->s.htile_offset : j.im->s.bytes;
+        if (!nvn2_room(n, 256, 0)) {                                     // nothing recorded uses it yet: the CPU can do it
+            memset(j.im->mem.cpu, 0, bytes), nvn2_flush(n, &(PdirectMem){j.im->mem.cpu, j.im->gpu, bytes});
+            continue;
+        }
         if (!some++) nvn2_barrier(n);
-        pdirect_fill(n->c, j.im->gpu, j.im->s.htile_bytes ? j.im->s.htile_offset : j.im->s.bytes, 0);
+        pdirect_fill(n->c, j.im->gpu, bytes, 0);
     }
     n->jobs = left;
     if (some) n->worked = 1, nvn2_barrier(n);
@@ -151,7 +156,9 @@ void nvn2_recode_flush(PdirectNvn2 *n) {
             if (meets) break;
             if (j->bw) j->rgba = used, used += (j->w * j->h + 63) & ~63u;
         }
-        if (!batch(n, n->job + from, to - from)) break;
+        if (batch(n, n->job + from, to - from)) continue;
+        for (uint32_t i = from; i < n->jobs; i++) lost(n, &n->job[i]);   // the rest has no room either
+        break;
     }
     n->jobs = 0;
 }

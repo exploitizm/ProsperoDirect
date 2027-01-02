@@ -117,7 +117,13 @@ PdirectResult pdirect_sparse_destroy(PdirectDevice *d, uint64_t gpu, PdirectFenc
 PdirectResult pdirect_sparse_bind(PdirectDevice *d, uint64_t gpu, uint64_t size, const PdirectMem *from, uint64_t at) {
     SPARSE(sparse_bind(d->sparse, gpu, size, from, at), "binding %llu bytes at 0x%llx", (unsigned long long)size, (unsigned long long)gpu);
 }
-void pdirect_sparse_commit(PdirectDevice *d) { if (d->sparse) lock(d), sparse_commit(d->sparse), unlock(d); }
+PdirectResult pdirect_sparse_commit(PdirectDevice *d) {
+    if (!d->sparse) return PDIRECT_OK;
+    lock(d);
+    const PdirectResult r = sparse_commit(d->sparse);
+    unlock(d);
+    return r ? pdirect_fail(d, r, "the GPU was not told of the new sparse pages: call it again") : r;
+}
 PdirectResult pdirect_sparse_unbind(PdirectDevice *d, uint64_t gpu, uint64_t size, PdirectFence after) {
     SPARSE(sparse_unbind(d->sparse, gpu, size, after), "unbinding %llu bytes at 0x%llx", (unsigned long long)size, (unsigned long long)gpu);
 }

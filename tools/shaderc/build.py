@@ -48,6 +48,7 @@ def cross_file(path, target, zig):
             (found / f"{name}.pc").write_text(f"Name: {name}\nDescription: headers\nVersion: {ask('--modversion')}\nCflags: -I{found / 'libdrm'}\n")
     cc = [str(zig), "cc", "-target", triple, "-mcpu=x86_64_v2"]
     flags = ["-fno-sanitize=undefined", "-g0"]
+    strip = ["-s"] if target == "linux" else []            # Zig's own libraries bring debug information with this computer's paths
     text = f"""[binaries]
 c = {cc}
 cpp = {[str(zig), "c++", *cc[2:]]}
@@ -62,6 +63,8 @@ pkg_config_libdir = {[str(found)]}
 [built-in options]
 c_args = {flags}
 cpp_args = {flags}
+c_link_args = {strip}
+cpp_link_args = {strip}
 
 [host_machine]
 system = '{system}'

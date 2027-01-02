@@ -53,11 +53,15 @@ typedef struct {
     int (*shader)(void *ctx, const PdirectNvn2Prog *prog, int stage, const PdirectNvn2Variant *v, PdirectNvn2Shader *out); // stage: PDIRECT_NVN2_STAGE_*; >0: loaded, <0: stage absent in prog, 0: missing
     void (*guest_read)(void *ctx, uint64_t addr, uint64_t size);   // may be NULL: the adapter or the GPU is about to read this
     void (*guest_written)(void *ctx, uint64_t addr, uint64_t size);   // may be NULL: the GPU will write this
+    // May be NULL. With copy_uniforms: these bytes as they were when the submission being recorded was made, for a game that rewrites its
+    // uniform buffers before the recording comes to them. NULL: as they are now.
+    const void *(*uniform_bytes)(void *ctx, uint64_t addr, uint64_t size);
     void (*guest_watch)(void *ctx, uint64_t addr, uint64_t size);   // may be NULL: a texture was read from there. The caller tells of later CPU writes with pdirect_nvn2_guest_written
     // A report that is no count of samples holds a time. 1: the caller writes it, in the clock that the game measures its frames with
     // (pdirect_nvn2_ended says when the submission ended). 0 or no function: the GPU writes its own clock, which few games expect
     int (*time_report)(void *ctx, uint64_t addr);
     int (*guest_needed)(void *ctx, uint64_t addr, uint64_t size);    // for PDIRECT_NVN2_MAP_LAZY: the GPU will use this, once for each 64 KiB. 0: it cannot
+    void (*guest_idle)(void *ctx, uint64_t addr, uint64_t size);   // may be NULL. Undoes guest_needed: see pdirect_nvn2_release_idle
     void (*log)(void *ctx, const char *line);                      // may be NULL
     // May be NULL. Calls work(arg, i) for each i below count, on any threads and in any order, and returns when all are done: for
     // decoding textures, the one thing here that takes long.
@@ -118,6 +122,7 @@ typedef struct {
     uint64_t barriers, l2_drops;                                // full barriers, and those of them that emptied the L2 cache
     uint64_t cull_draws;                                        // with a vertex shader that culls
     uint64_t page_for_ns, page_zero_ns, pages_zeroed;           // trace_pages only. Zero and flush time is included in page_for_ns
+    uint64_t trimmed, trimmed_bytes, remade;                    // images that pdirect_nvn2_trim_images dropped, and those of them that were made anew within 2,000 submissions
 } PdirectNvn2Stats;
 
 PdirectResult pdirect_nvn2_open(PdirectDevice *d, const PdirectNvn2Config *cfg, const PdirectNvn2Host *host, PdirectNvn2 **out);
@@ -153,6 +158,16 @@ PdirectResult pdirect_nvn2_texture_register(PdirectNvn2 *n, uint32_t index, cons
 PdirectResult pdirect_nvn2_sampler_register(PdirectNvn2 *n, uint32_t index, const PdirectNvn2SampPar *p);
 // The game itself has run out of memory: for the next 64 submissions, images that were not used for 40 give theirs back; empty slabs at once.
 void pdirect_nvn2_low_memory(PdirectNvn2 *n);
+// Drops textures that no submission used for `idle` or more of them, the longest unused first, until `most` bytes are on their way back: free once
+// the GPU has ended what uses them and pdirect_mem_poll has run. Only those that can be read again from the game's memory, and no sparse ones. Between
+// submissions, also when none come any more. Returns the bytes; *eligible (may be NULL): of all that could have gone.
+uint64_t pdirect_nvn2_trim_images(PdirectNvn2 *n, uint32_t idle, uint64_t most, uint64_t *eligible);
+// Memory mapped with PDIRECT_NVN2_MAP_LAZY goes back to the host: pages that nothing looked up during the last `epochs` calls (2 to 100) and the
+// GPU never wrote, `most` bytes at most. PdirectNvn2Host.guest_idle hears of each in a later call, or in pdirect_nvn2_unmap, when the GPU has
+// ended what may use it; until then it must stay. If it is used again, guest_needed is asked again, perhaps before guest_idle was called. Between submissions
+// only. The caller waits for the GPU (pdirect_nvn2_finish) before it unmaps. Returns the bytes that left.
+typedef struct { uint64_t ready, idle, wrote, tail; } PdirectNvn2Idle;    // bytes: with memory; idle; the GPU wrote; idle but for a pointer without a size
+uint64_t pdirect_nvn2_release_idle(PdirectNvn2 *n, uint32_t epochs, uint64_t most, PdirectNvn2Idle *out);
 void pdirect_nvn2_texture_release(PdirectNvn2 *n, const PdirectNvn2Tex *t); // the game finalized it: its memory gets another use
 // Texels between plain rows and a texture, now: waits for the GPU. row and image: bytes from one row and one slice to the next, 0: packed.
 PdirectResult pdirect_nvn2_write_texels(PdirectNvn2 *n, const PdirectNvn2Tex *t, const PdirectNvn2View *v, const PdirectNvn2CopyRegion *r, const void *from, uint64_t row, uint64_t image);

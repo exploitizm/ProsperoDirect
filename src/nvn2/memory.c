@@ -34,6 +34,27 @@ uint64_t nvn2_physical(const Memory *m, uint64_t guest) {
     return p ? p + (guest & 0xffff) : 0;
 }
 
+// Of pdirect_nvn2_release_idle. Apart from the functions that every draw calls: those keep the profile they were built with.
+static void mark(const Memory *m, Range *r, uint64_t p, uint64_t end, int all) {
+    if (all && end - p > 16) {                                           // all the rest of a pool, perhaps for every draw
+        if (r->tail_used != m->epoch || p < r->tail) r->tail = p, r->tail_used = m->epoch;
+        return;
+    }
+    uint8_t *u = r->used - (r->guest >> 16);
+    for (; p < end; p++) if (u[p] != m->epoch) u[p] = m->epoch;
+}
+void nvn2_used_past(PdirectNvn2 *n, const Buffer *b) {
+    if (!b->gpu || b->size == ~0u || !n->host.guest_idle) return;
+    Memory *m = &n->mem;
+    struct Past *q = &m->past[(b->addr >> 16) % (sizeof m->past / sizeof *m->past)];
+    if (q->page == b->addr >> 16 && q->epoch == m->epoch) return;
+    const uint64_t at = nvn2_physical(m, b->addr);
+    Range *r = at ? (Range *)nvn2_range(m, at) : NULL;
+    if (!r || !r->ready) return;
+    *q = (struct Past){b->addr >> 16, m->epoch};
+    const uint64_t last = (r->guest + r->size - 1) >> 16, p = at >> 16, end = p + READ_PAST / GUEST_PAGE + 1;
+    mark(m, r, p, at != b->addr ? p + 1 : end <= last ? end : last + 1, 0);
+}
 uint64_t nvn2_gpu(PdirectNvn2 *n, uint64_t guest, uint64_t need, uint64_t *left) {
     const Memory *m = &n->mem;
     Range *r = (Range *)nvn2_range(m, guest);
@@ -48,6 +69,7 @@ uint64_t nvn2_gpu(PdirectNvn2 *n, uint64_t guest, uint64_t need, uint64_t *left)
     if (r->ready) {
         const uint64_t base = r->guest >> 16, last = (r->guest + r->size - 1) >> 16;
         uint64_t p = guest >> 16, end = (guest + (need < rest ? need : rest) + 0xffff) >> 16;   // the pages needed, and those after them that are there already
+        mark(m, r, p, end, need >= rest);
         while (p < end) {
             if (p >= r->run_lo && p < r->run_hi) { p = r->run_hi; continue; }   // a pointer may ask for all of a pool
             if (r->ready[p - base]) { p++; continue; }
@@ -77,6 +99,63 @@ uint64_t nvn2_gpu(PdirectNvn2 *n, uint64_t guest, uint64_t need, uint64_t *left)
     }
     *left = rest;
     return r->gpu + (guest - r->guest);
+}
+void nvn2_wrote(Memory *m, uint64_t guest, uint64_t size) {
+    for (uint64_t at = guest; size && at < guest + size; at = (at | 0xffff) + 1) {
+        const uint64_t p = nvn2_physical(m, at);
+        const Range *r = p ? nvn2_range(m, p) : NULL;
+        if (r && r->wrote) r->wrote[(p >> 16) - (r->guest >> 16)] = 1;
+    }
+}
+void nvn2_leave(PdirectNvn2 *n, uint64_t guest, uint64_t size) {
+    Memory *m = &n->mem;
+    uint32_t k = 0;
+    for (uint32_t i = 0; i < m->leavings; i++) {
+        const struct Leaving l = m->leaving[i];
+        if (l.guest < guest + size && guest < l.guest + l.size && pdirect_fence_done(n->d, l.after)) n->host.guest_idle(n->host.ctx, l.guest, l.size);
+        else m->leaving[k++] = l;
+    }
+    m->leavings = k;
+}
+// A page leaves in two steps. First look-ups find it gone: what is bound is looked up again before anything is recorded (changes), and
+// what is used after all becomes the GPU's anew. The host hears of it once the GPU has ended all that was recorded before.
+uint64_t pdirect_nvn2_release_idle(PdirectNvn2 *n, uint32_t epochs, uint64_t most, PdirectNvn2Idle *out) {
+    Memory *m = &n->mem;
+    uint64_t gone = 0;
+    PdirectNvn2Idle sum = {0};
+    if (!n->host.guest_idle || n->c) return 0;
+    nvn2_leave(n, 0, UINT64_MAX);
+    for (uint32_t i = 0; i < m->ranges; i++) {
+        Range *r = &m->range[i];
+        if (!r->ready) continue;
+        const uint64_t base = r->guest >> 16, pages = ((r->guest + r->size - 1) >> 16) - base + 1;
+        const uint64_t tail = (uint8_t)(m->epoch - r->tail_used) < epochs ? r->tail - base : pages;
+        const uint64_t was = gone;
+        for (uint64_t p = 0, to; p < pages; p = to) {
+            to = p + 1;
+            if (!r->ready[p]) continue;
+            sum.ready += GUEST_PAGE;
+            const int old = (uint8_t)(m->epoch - r->used[p]) >= epochs;
+            sum.wrote += r->wrote[p] ? GUEST_PAGE : 0, sum.tail += old && !r->wrote[p] && p >= tail ? GUEST_PAGE : 0;
+            if (!old || r->wrote[p] || p >= tail) continue;
+            sum.idle += GUEST_PAGE;
+            if (gone >= most) continue;
+            while (to < pages && r->ready[to] && !r->wrote[to] && to < tail && (uint8_t)(m->epoch - r->used[to]) >= epochs && gone + (to - p) * GUEST_PAGE < most) to++, sum.idle += GUEST_PAGE, sum.ready += GUEST_PAGE;
+            if (m->leavings == m->leaving_cap) {
+                const uint32_t cap = m->leaving_cap ? m->leaving_cap * 2 : 256;
+                struct Leaving *l = realloc(m->leaving, cap * sizeof *l);
+                if (!l) { to = p + 1; continue; }
+                m->leaving = l, m->leaving_cap = cap;
+            }
+            const uint64_t lo = (base + p) << 16 > r->guest ? (base + p) << 16 : r->guest, hi = (base + to) << 16 < r->guest + r->size ? (base + to) << 16 : r->guest + r->size;
+            m->leaving[m->leavings++] = (struct Leaving){lo, hi - lo, n->last};
+            memset(r->ready + p, 0, to - p), gone += (to - p) * GUEST_PAGE;
+        }
+        if (gone != was) r->run_lo = r->run_hi = 0;
+    }
+    m->epoch++, m->changes++;                                            // what is bound now is used in the new epoch
+    if (out) *out = sum;
+    return gone;
 }
 void *nvn2_cpu(const Memory *m, uint64_t guest, uint64_t size) {
     const uint64_t p = nvn2_physical(m, guest);
@@ -165,9 +244,10 @@ PdirectResult pdirect_nvn2_map(PdirectNvn2 *n, uint64_t guest, uint64_t size, vo
     uint32_t *written = calloc((size_t)(((guest + size - 1) >> 16) - (guest >> 16) + 1), 4);
     uint32_t *part = calloc((size_t)(size >> 12), 4);
     uint8_t *ready = how & PDIRECT_NVN2_MAP_LAZY ? calloc((size_t)(((guest + size - 1) >> 16) - (guest >> 16) + 1), 1) : NULL;
-    if (!written || !part || (how & PDIRECT_NVN2_MAP_LAZY && !ready)) return free(written), free(part), free(ready), PDIRECT_ERR_MEMORY;
+    uint8_t *used = ready ? calloc((size_t)(((guest + size - 1) >> 16) - (guest >> 16) + 1), 1) : NULL, *wrote = ready ? calloc((size_t)(((guest + size - 1) >> 16) - (guest >> 16) + 1), 1) : NULL;
+    if (!written || !part || (how & PDIRECT_NVN2_MAP_LAZY && (!ready || !used || !wrote))) return free(written), free(part), free(ready), free(used), free(wrote), PDIRECT_ERR_MEMORY;
     memmove(m->range + i + 1, m->range + i, (m->ranges - i) * sizeof *m->range);
-    m->range[i] = (Range){guest, size, gpu, cpu, written, part, ready, how & PDIRECT_NVN2_MAP_GPU_ONLY, 0, 0};
+    m->range[i] = (Range){guest, size, gpu, cpu, written, part, ready, how & PDIRECT_NVN2_MAP_GPU_ONLY, 0, 0, used, wrote, 0, (uint8_t)(m->epoch - 128)};
     m->ranges++, m->changes++;
     return PDIRECT_OK;
 }
@@ -176,6 +256,14 @@ void pdirect_nvn2_unmap(PdirectNvn2 *n, uint64_t guest) {
     const uint32_t i = find(m, guest);
     if (i == m->ranges || m->range[i].guest != guest) return;
     nvn2_images_unmap(n, guest, m->range[i].size);
+    if (m->leavings) {
+        uint32_t k = 0;
+        nvn2_leave(n, guest, m->range[i].size);
+        for (uint32_t j = 0; j < m->leavings; j++)                       // none is left unless the GPU hangs
+            if (m->leaving[j].guest >= guest + m->range[i].size || m->leaving[j].guest + m->leaving[j].size <= guest) m->leaving[k++] = m->leaving[j];
+        m->leavings = k;
+    }
+    free(m->range[i].used), free(m->range[i].wrote);
     free(m->range[i].written), free(m->range[i].part), free(m->range[i].ready);
     m->ranges--, m->changes++;
     memmove(m->range + i, m->range + i + 1, (m->ranges - i) * sizeof *m->range);
@@ -282,6 +370,7 @@ static int uniforms_ready(PdirectNvn2 *n) {
     return n->uniform && n->uniform_page;
 }
 void nvn2_gpu_writes(PdirectNvn2 *n, uint64_t guest, uint64_t size) {    // from here on, shaders read these bytes in place
+    nvn2_wrote(&n->mem, guest, size);
     if (!n->cfg.copy_uniforms || !size || !uniforms_ready(n)) return;
     const uint64_t first = guest >> 12, last = (guest + size - 1) >> 12;
     int copied = 0;
@@ -309,7 +398,8 @@ uint64_t nvn2_uniforms(PdirectNvn2 *n, const Buffer *b, uint32_t bytes, uint32_t
         const uint32_t w = n->uniform_page[p % UNIFORM_PAGES].written;
         if (w && n->submission + 1 - w <= WRITTEN_FOR) return b->gpu;
     }
-    const void *from = nvn2_cpu(&n->mem, b->addr, bytes);
+    const void *from = n->host.uniform_bytes ? n->host.uniform_bytes(n->host.ctx, b->addr, bytes) : NULL;
+    if (!from) from = nvn2_cpu(&n->mem, b->addr, bytes);
     uint64_t copy;
     void *to = from ? nvn2_table(n, bytes, 256, &copy) : NULL;
     if (!to) return b->gpu;

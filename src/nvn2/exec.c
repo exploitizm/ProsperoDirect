@@ -300,6 +300,7 @@ static void report(PdirectNvn2 *n, uint64_t type, uint64_t addr) {
     uint64_t left, gpu = nvn2_gpu(n, addr, 16, &left);
     if (!gpu || left < 16 || gpu & 7) return;
     if (type != 1 && !(n->host.time_report && n->host.time_report(n->host.ctx, addr))) {
+        nvn2_wrote(&n->mem, addr, 16);
         pdirect_fill(n->c, gpu, 8, 0);
         pdirect_timestamp(n->c, gpu + 8);
         n->worked = n->drop_l2 = 1;
@@ -357,6 +358,7 @@ static int op(PdirectNvn2 *n, const PdirectNvn2OpHdr *h, int depth) {    // 0: t
         const PdirectNvn2OpEvent *e = a;
         uint64_t left, gpu = nvn2_gpu(n, e->val, 4, &left);
         for_cpu(n);
+        nvn2_wrote(&n->mem, e->val, 4);
         if (gpu && left >= 4 && !(gpu & 3)) pdirect_fill(n->c, gpu, 4, e->value), n->worked = n->drop_l2 = 1;
         break;
     }
@@ -711,7 +713,7 @@ void pdirect_nvn2_close(PdirectNvn2 *n) {
     pdirect_mem_poll(n->d);
     for (uint32_t i = 0; i < n->queues; i++) free(n->queue[i]);
     for (int i = 0; i < 4; i++) free(n->scratch[i]);
-    for (uint32_t i = 0; i < n->mem.ranges; i++) free(n->mem.range[i].written), free(n->mem.range[i].part), free(n->mem.range[i].ready);
-    free(n->mem.range), free(n->mem.vpage), free(n->mem.owner), free(n->mark), free(n);
+    for (uint32_t i = 0; i < n->mem.ranges; i++) free(n->mem.range[i].written), free(n->mem.range[i].part), free(n->mem.range[i].ready), free(n->mem.range[i].used), free(n->mem.range[i].wrote);
+    free(n->mem.leaving), free(n->mem.range), free(n->mem.vpage), free(n->mem.owner), free(n->mark), free(n);
 }
 void pdirect_nvn2_stats(const PdirectNvn2 *n, PdirectNvn2Stats *out) { *out = n->st; }

@@ -160,25 +160,26 @@ static void give_free(void *ctx, uint64_t phys, uint64_t size) {
     if (rc) failed("release", phys, size, rc);
 }
 static Pieces pieces;
-static const PiecesOps PIECES_OF = {look_free, take_free, give_free, NULL};
-// The memory of one mapping need not be in one piece, only the low heap's and what sparse pages show (one UNIT, which is always whole).
-// After hours the free memory is in small pieces, and a request for a large one fails at once with a gigabyte free. That answer takes
-// longer than all the rest, so for a while after one, requests of that size are not tried whole.
-static uint64_t too_large;
-static uint32_t skip_whole;
+static int any_rc;
+static int any_free(void *ctx, uint64_t *phys, uint64_t size, uint64_t align) {
+    int64_t at = 0;
+    (void)ctx;
+    if ((any_rc = sceKernelAllocateDirectMemory(0, (int64_t)sceKernelGetDirectMemorySize(), size, align, TYPE_WB, &at))) return 0;
+    return *phys = (uint64_t)at, 1;
+}
+static const PiecesOps PIECES_OF = {look_free, take_free, give_free, NULL, any_free};
+static PiecesTried tried;
+// The memory of one mapping need not be in one piece, only the low heap's.
 int plat_map(uint64_t size, int low, PdirectMem *out, uint64_t *phys_out) {
-    int64_t phys = 0;
     // Addresses go in units of 2 MiB, each has page tables of its own; the memory behind them in pieces of 64 KiB.
-    const uint64_t room = (size + UNIT - 1) / UNIT * UNIT, grain = size < UNIT ? SPARSE_PAGE : UNIT, all = (uint64_t)sceKernelGetDirectMemorySize();
-    const int may_split = !low && size > SPARSE_PAGE && size != UNIT;
-    int rc = -1;
-    if (may_split && plat_split) rc = -1;
-    else if (may_split && skip_whole && size >= too_large) skip_whole--;
-    else if ((rc = sceKernelAllocateDirectMemory(0, (int64_t)all, size, grain, TYPE_WB, &phys)) && size == UNIT && !low)
-        rc = sceKernelAllocateDirectMemory(0, (int64_t)all, size, SPARSE_PAGE, TYPE_WB, &phys);
-    else if (rc && may_split) too_large = size, skip_whole = 256;
-    const uint64_t list = rc && may_split ? pieces_take(&pieces, &PIECES_OF, size, UNIT, SPARSE_PAGE) : 0;
-    if (rc && !list) return failed("allocation", 0, size, rc);
+    const uint64_t room = (size + UNIT - 1) / UNIT * UNIT;
+    uint64_t got = 0;
+    int rc = 0;
+    if (plat_split && !low && size > SPARSE_PAGE && size != UNIT) got = pieces_take(&pieces, &PIECES_OF, size, UNIT, SPARSE_PAGE), rc = got ? 0 : -1;
+    else if (!pieces_get(&pieces, &PIECES_OF, &tried, size, low, UNIT, SPARSE_PAGE, &got)) rc = any_rc ? any_rc : -1;
+    if (rc) return failed("allocation", 0, size, rc);
+    const uint64_t list = got & PIECES_HANDLE ? got : 0;
+    const int64_t phys = (int64_t)got;
     const uint64_t main_at = low ? 0 : va_take(&main_va, room);
     void *va = (void *)main_at;                      // without a hint the kernel picks the window at 0x2_0000_0000
     uint64_t done = 0;

@@ -21,6 +21,7 @@ int host_map_at(void *cpu, uint64_t gpu, uint64_t size);   // makes memory mappe
 void host_unmap_at(uint64_t gpu);
 void *host_shader(uint64_t gpu, uint64_t size);            // the same through a shader: missing sparse pages are 0, and it may remember old ones
 // For a stand-in kernel (tests/host/run_title.c)
+extern uint32_t host_refuse, host_refused;                  // 1: plat_map finds no memory; how often it was asked since
 uint64_t host_phys_take(uint64_t size);                    // multiples of 2 MiB; 0 if there is none left
 void host_phys_give(uint64_t phys, uint64_t size);
 void *host_show(void *at, uint64_t phys, uint64_t size);   // makes that memory visible, at any address if at is NULL

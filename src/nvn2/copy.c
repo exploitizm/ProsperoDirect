@@ -189,6 +189,7 @@ void nvn2_write_back(PdirectNvn2 *n) {
         uint32_t desc[16] = {0}, at[2];
         uint64_t left, size = (uint64_t)pitch * (h - 1) + (uint64_t)w * b.bytes, gpu = nvn2_gpu(n, t->mem, size, &left);
         im->back = 0;
+        nvn2_wrote(&n->mem, t->mem, size);
         if (n->error) continue;
         if (!gpu || left < size || b.bw != 1 || b.bytes != im->bytes || pitch % b.bytes || !view_of(desc, im, 0, 0, 0, 0, at) || !pdirect_texel_buffer_desc(desc + 8, gpu, b.bytes, (uint32_t)(size / b.bytes)) ||
             !go(n, T2B, desc, at, (const uint32_t[2]){0}, w, h, pitch / b.bytes))

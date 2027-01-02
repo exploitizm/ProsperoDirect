@@ -11,7 +11,7 @@ int plat_open(char *err, size_t errn);                       // 1 on success, fo
 void plat_close(void);
 // Direct memory the CPU and the GPU share. low: inside the window 32-bit GPU pointers reach.
 // size: a multiple of 2 MiB. phys names the memory to plat_unmap and plat_sparse_map, plus an offset. With bit 63 it is in several pieces,
-// which only plat_unmap and plat_piece take; memory of exactly 2 MiB, or for the low heap, never is.
+// which only plat_unmap and plat_piece take; memory for the low heap never is.
 int plat_map(uint64_t size, int low, PdirectMem *out, uint64_t *phys);
 extern uint32_t plat_split;                          // probes only: nothing whole, but pieces of at most so many bytes in descending order; 0: off
 void plat_unmap(PdirectMem *m, uint64_t phys);

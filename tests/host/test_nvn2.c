@@ -418,6 +418,22 @@ static int test_watch(PdirectDevice *d) {
         CHECK(!small_run(&s), "an empty submission");
         CHECK(pdirect_nvn2_read_image(s.n, &own, 0, 0, got, sizeof got, &format, &w, &h) == sizeof got && got[0] == (way > 1 ? 50 + way : 10), "way %d: holds %u", way, got[0]);
     }
+    // Dropped when memory is short: the longest unused first, not what was used lately, nor what the GPU wrote; and it comes back right.
+    PdirectNvn2Tex late = t;
+    late.serial = 11, late.mem = SMALL_AT + 0x18000;
+    for (int i = 0; i < 5; i++) CHECK(!small_run(&s), "an empty submission");
+    uint64_t could = 0;
+    Image *new = nvn2_image(s.n, &late);
+    CHECK(new && !small_run(&s), "another image");
+    CHECK(!pdirect_nvn2_trim_images(s.n, 50, ~0ull, &could) && !could, "nothing is idle for that long");
+    CHECK(!pdirect_nvn2_trim_images(s.n, 4, 0, &could) && could, "it could");
+    pdirect_nvn2_stats(s.n, &was);
+    CHECK(pdirect_nvn2_trim_images(s.n, 1, 1, NULL) && nvn2_find_image(s.n, &late) == new && !nvn2_find_image(s.n, &own) && nvn2_find_image(s.n, &t), "the longest unused, one, and not what the GPU wrote");
+    CHECK(nvn2_image(s.n, &own) && !small_run(&s), "made anew");
+    pdirect_nvn2_stats(s.n, &is);
+    CHECK(is.trimmed == was.trimmed + 1 && is.remade == was.remade + 1 && is.trimmed_bytes > was.trimmed_bytes, "counted");
+    CHECK(pdirect_nvn2_read_image(s.n, &own, 0, 0, got, sizeof got, &format, &w, &h) == sizeof got && got[0] == 53, "holds %u", got[0]);
+    im = nvn2_find_image(s.n, &own);
     // The same through the texture heap, which has a short way for what did not change.
     CHECK(!pdirect_nvn2_texture_register(s.n, 7, &own, NULL) && nvn2_use_handle(s.n, 7, 0), "a handle");
     for (int i = 0; i < 6; i++) CHECK(!small_run(&s), "an empty submission");
@@ -627,6 +643,42 @@ static int test_pointed(PdirectDevice *d, int copies) {
     return 0;
 }
 
+// The game has rewritten a uniform buffer since it made the submission: what the caller kept of it counts, memory only where it kept nothing.
+typedef struct { _Alignas(8) uint8_t kept[256]; uint64_t from; int asked; } Kept;
+static const void *kept_bytes(void *ctx, uint64_t addr, uint64_t size) {
+    Kept *k = ctx;
+    k->asked++;
+    return k->from && addr >= k->from && addr + size <= k->from + sizeof k->kept ? k->kept + (addr - k->from) : NULL;
+}
+static int test_kept(PdirectDevice *d) {                                 // after test_pointed: pointed_ps takes the texture's handle from uniform buffer 2
+    for (int kept = 0; kept < 2; kept++) {
+        Small s;
+        Kept k = {.from = kept ? SMALL_AT + 0x1000 : 0};
+        memcpy(k.kept, &(uint64_t){1}, 8);
+        if (small_open(&s, d, (PdirectNvn2Config){.copy_uniforms = 1}, &(PdirectNvn2Host){.ctx = &k, .shader = pointed_shader, .uniform_bytes = kept_bytes})) return 1;
+        const PdirectNvn2TexDesc small = {.target = PDIRECT_NVN2_TARGET_2D, .format = 0x25, .width = 4, .height = 4, .depth = 1, .levels = 1, .samples = 1};
+        const PdirectNvn2Tex rt = {.d = {.target = PDIRECT_NVN2_TARGET_2D, .format = 0x25, .flags = PDIRECT_NVN2_TEX_DISPLAY, .width = 64, .height = 64, .depth = 1, .levels = 1, .samples = 1}, .mem = SMALL_AT + 0x20000, .serial = 1};
+        for (uint32_t i = 1; i < 3; i++) CHECK(!pdirect_nvn2_texture_register(s.n, i, &(PdirectNvn2Tex){.d = small, .mem = SMALL_AT + 0x10000 * i, .serial = 1 + i}, NULL), "texture");
+        memcpy(s.pool.cpu + 0x1000, &(uint64_t){2}, 8);                  // the next frame's
+        const PdirectNvn2Prog prog = {.nstage = 2, .serial = 1};
+        PdirectNvn2OpBindVattr attr = {.n = 2};
+        memcpy(&attr.st, (const PdirectNvn2VaSt[2]){{.fmt = 0x22}, {.fmt = 0x22, .offset = 12}}, 2 * sizeof(PdirectNvn2VaSt));
+        PUT(&s, PDIRECT_NVN2_OP_SET_RT, (PdirectNvn2OpSetRt){.n = 1, .color[0] = &rt});
+        PUT(&s, PDIRECT_NVN2_OP_BIND_PROGRAM, (PdirectNvn2OpBindProgram){.prog = &prog, .stages = 1 << PDIRECT_NVN2_STAGE_VS | 1 << PDIRECT_NVN2_STAGE_FS});
+        PUT(&s, PDIRECT_NVN2_OP_BIND_VATTR, attr);
+        PUT(&s, PDIRECT_NVN2_OP_BIND_VSTREAM, (PdirectNvn2OpBindVstream){.n = 1, .st[0] = {.stride = 24}});
+        PUT(&s, PDIRECT_NVN2_OP_BIND_VBUF, (PdirectNvn2OpBindVbuf){.n = 1, .r[0] = {SMALL_AT, 256}});
+        PUT(&s, PDIRECT_NVN2_OP_BIND_UBO, (PdirectNvn2OpBindBuf){.stage = PDIRECT_NVN2_STAGE_VS, .addr = SMALL_AT + 0x4000, .size = 256});
+        PUT(&s, PDIRECT_NVN2_OP_BIND_UBO, (PdirectNvn2OpBindBuf){.stage = PDIRECT_NVN2_STAGE_FS, .index = 2, .addr = SMALL_AT + 0x1000, .size = 256});
+        PUT(&s, PDIRECT_NVN2_OP_DRAW, (PdirectNvn2OpDraw){.prim = 4, .count = 3, .instances = 1});
+        CHECK(!small_run(&s), "submit: %s", d->error);
+        CHECK(k.asked > 0, "the caller was not asked");
+        CHECK((s.n->slot[1].image != NULL) == kept && (s.n->slot[2].image != NULL) == !kept, "kept %d: textures read: %d and %d", kept, s.n->slot[1].image != NULL, s.n->slot[2].image != NULL);
+        small_close(&s);
+    }
+    return 0;
+}
+
 // Vertices as the game packs them, of 26 bytes and from an address that is no multiple of 4: the picture must be the same.
 static int scene_shader(void *ctx, const PdirectNvn2Prog *p, int st, const PdirectNvn2Variant *v, PdirectNvn2Shader *o) {
     (void)ctx; (void)p; (void)v;
@@ -696,6 +748,11 @@ static int asked_for(void *ctx, uint64_t lo, uint64_t size) {
     asked_lo = lo < asked_lo ? lo : asked_lo, asked_hi = lo + size > asked_hi ? lo + size : asked_hi, asked += size;
     return 1;
 }
+static uint64_t idle_lo, idle_hi, idled;
+static void told_idle(void *ctx, uint64_t lo, uint64_t size) {
+    (void)ctx;
+    idle_lo = lo < idle_lo ? lo : idle_lo, idle_hi = lo + size > idle_hi ? lo + size : idle_hi, idled += size;
+}
 static void say(void *ctx, const char *line) { (void)ctx; fprintf(stderr, "SAY %s\n", line); }
 static int behind_shader(void *ctx, const PdirectNvn2Prog *p, int st, const PdirectNvn2Variant *v, PdirectNvn2Shader *o) {
     if (st == PDIRECT_NVN2_STAGE_FS) o->storage = &behind, o->storage_count = 1;
@@ -717,7 +774,7 @@ static int test_behind(PdirectDevice *d, int written, int vertices) {
     Small s;
     PdirectMem lazy;
     PdirectNvn2Stats st;
-    if (small_open(&s, d, (PdirectNvn2Config){0}, &(PdirectNvn2Host){.shader = behind_shader, .guest_needed = asked_for, .log = say})) return 1;
+    if (small_open(&s, d, (PdirectNvn2Config){0}, &(PdirectNvn2Host){.shader = behind_shader, .guest_needed = asked_for, .guest_idle = told_idle, .log = say})) return 1;
     CHECK(!pdirect_mem_alloc(d, PDIRECT_HEAP_MAIN, LAZY, 65536, &lazy) && !pdirect_nvn2_map(s.n, AT, LAZY, lazy.cpu, lazy.gpu, PDIRECT_NVN2_MAP_LAZY), "map");
     asked_lo = ~0ull, asked_hi = asked = 0;
     const PdirectNvn2Tex rt = {.d = {.target = PDIRECT_NVN2_TARGET_2D, .format = 0x25, .flags = PDIRECT_NVN2_TEX_DISPLAY, .width = 64, .height = 64, .depth = 1, .levels = 1, .samples = 1}, .mem = SMALL_AT + 0x20000, .serial = 1};
@@ -739,7 +796,28 @@ static int test_behind(PdirectDevice *d, int written, int vertices) {
     CHECK(st.draws == 1 && !st.skipped_draws && asked_lo == from && asked_hi == to && asked == to - from, "written %d, vertices %d: %llu draws, asked for 0x%llx to 0x%llx, %llu bytes", written, vertices,
           (unsigned long long)st.draws, (unsigned long long)asked_lo, (unsigned long long)asked_hi, (unsigned long long)asked);
     if (vertices) CHECK(s.n->s->vbuf[0].gpu && nvn2_extent(&s.n->s->vbuf[0]) >= READ_PAST, "a vertex buffer of size 0");
-    pdirect_nvn2_unmap(s.n, AT);
+    // What nothing looks up goes back, in two steps; what is bound is looked up by every submission after a call, and what the GPU wrote stays.
+    PdirectNvn2Idle sum;
+    idle_lo = ~0ull, idle_hi = idled = 0;
+    for (int i = 0; i < 4; i++) {
+        CHECK(!pdirect_nvn2_release_idle(s.n, 2, ~0ull, &sum) && sum.ready == to - from && !sum.idle && sum.wrote == (written ? to - from : 0), "call %d: in use, %llu ready, %llu idle, %llu written", i,
+              (unsigned long long)sum.ready, (unsigned long long)sum.idle, (unsigned long long)sum.wrote);
+        PUT(&s, PDIRECT_NVN2_OP_DRAW, (PdirectNvn2OpDraw){.prim = 4, .count = 3, .instances = 1});
+        CHECK(!small_run(&s) && asked == to - from, "a draw again: asked for %llu", (unsigned long long)asked);
+    }
+    CHECK(!pdirect_nvn2_release_idle(s.n, 2, ~0ull, NULL) && !pdirect_nvn2_release_idle(s.n, 2, ~0ull, NULL), "too early");
+    const uint64_t part = written ? 0 : 65536;
+    CHECK(pdirect_nvn2_release_idle(s.n, 2, 65536, &sum) == part && sum.idle == (written ? 0 : to - from) && !idled, "one page: %llu idle, %llu told", (unsigned long long)sum.idle, (unsigned long long)idled);
+    CHECK(pdirect_nvn2_release_idle(s.n, 2, ~0ull, NULL) == (written ? 0 : to - from - part) && idled == part, "the rest; told %llu", (unsigned long long)idled);
+    asked_lo = ~0ull, asked_hi = asked = 0;
+    PUT(&s, PDIRECT_NVN2_OP_DRAW, (PdirectNvn2OpDraw){.prim = 4, .count = 3, .instances = 1});
+    CHECK(!small_run(&s), "submit: %s", d->error);
+    if (!written) CHECK(asked_lo == from && asked_hi == to && asked == to - from, "used after all: asked for 0x%llx to 0x%llx, %llu bytes", (unsigned long long)asked_lo, (unsigned long long)asked_hi, (unsigned long long)asked);
+    pdirect_nvn2_stats(s.n, &st);
+    CHECK(st.draws == 6 && !st.skipped_draws, "%llu draws", (unsigned long long)st.draws);
+    const uint64_t told = idled;
+    pdirect_nvn2_unmap(s.n, AT);                                         // tells of what had left
+    CHECK(written ? !idled : idled == to - from && told == part && idle_lo == from && idle_hi == to, "unmapped: told %llu of %llu", (unsigned long long)idled, (unsigned long long)(to - from));
     pdirect_mem_retire(d, &lazy, (PdirectFence){d->submitted});
     small_close(&s);
     return 0;
@@ -1051,6 +1129,24 @@ static int test_sparse_starved(PdirectDevice *d) {
     return 0;
 }
 
+// No memory to hand texels to the GPU with: a submission of a thousand copies asks once, not a thousand times.
+static int test_stage_starved(PdirectDevice *d) {
+    Small s;
+    uint64_t gpu;
+    if (small_open(&s, d, (PdirectNvn2Config){.gpu_upload = 1}, &(PdirectNvn2Host){.shader = no_shader})) return 1;
+    CHECK(!small_run(&s), "submit: %s", d->error);
+    pdirect_mem_trim(d);
+    host_refuse = 1, host_refused = 0;
+    for (int i = 0; i < 1000; i++) CHECK(!nvn2_stage(s.n, 4096, &gpu), "a stage without memory");
+    CHECK(host_refused && host_refused <= 4, "the system was asked %u times", host_refused);
+    CHECK(!nvn2_stage(s.n, 8u << 20, &gpu) && host_refused <= 4, "more than what was refused: asked %u times", host_refused);
+    host_refuse = 0;
+    CHECK(!small_run(&s), "submit: %s", d->error);
+    CHECK(nvn2_stage(s.n, 4096, &gpu), "the next submission asks again: %s", d->error);
+    small_close(&s);
+    return 0;
+}
+
 // The game is out of memory: an image that is not used goes after some tens of submissions, not hundreds, and new ones are still made.
 static int test_low_memory(PdirectDevice *d) {
     int left[2];
@@ -1109,6 +1205,7 @@ int main(int argc, char **argv) {
     bad += test_hang(&d);
     bad += test_pointed(&d, 0);
     bad += test_pointed(&d, 1);
+    bad += test_kept(&d);
     bad += test_misaligned(&d);
     bad += test_behind(&d, 0, 0);
     bad += test_behind(&d, 1, 0);
@@ -1130,6 +1227,7 @@ int main(int argc, char **argv) {
     bad += test_starved(&d);
     bad += test_low_memory(&d);
     bad += test_sparse_starved(&d);
+    bad += test_stage_starved(&d);
 
     pdirect_close(&d);
     if (!bad) printf("test_nvn2: ALL PASSED\n");

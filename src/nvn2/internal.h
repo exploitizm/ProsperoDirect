@@ -9,7 +9,7 @@ enum { GUEST_PAGE = 65536, STAGES = 8, UNIFORMS = 18, STORAGES = 16, TEXTURES = 
 
 // ---- memory.c ----
 
-typedef struct { uint64_t guest, size, gpu; uint8_t *cpu; uint32_t *written, *part; uint8_t *ready; int gpu_only; uint64_t run_lo, run_hi; } Range;   // the count at the last CPU write: written by page, part by 4 KiB. ready: by page, the GPU can use it; NULL: all of it
+typedef struct { uint64_t guest, size, gpu; uint8_t *cpu; uint32_t *written, *part; uint8_t *ready; int gpu_only; uint64_t run_lo, run_hi; uint8_t *used, *wrote; uint64_t tail; uint8_t tail_used; } Range;   // used: the epoch of the last look-up of each page, tail: of all from there on, wrote: by the GPU;   // the count at the last CPU write: written by page, part by 4 KiB. ready: by page, the GPU can use it; NULL: all of it
 typedef struct { uint64_t physical, page; uint32_t call; } PageOwner;       // the last large mapping of a physical page: its place (guest >> 16)
 // page: guest >> 16; physical: the full address, 4 KiB-aligned (0: unmapped); call: the large mapping it came with, or 0
 typedef struct { uint64_t page, physical; uint32_t call; } VirtualPage;
@@ -19,12 +19,17 @@ typedef struct {
     PageOwner *owner; uint32_t owners, owner_cap, calls;                 // the same way
     uint32_t writes;                                                     // counts pdirect_nvn2_guest_written
     uint32_t moves;                                                      // counts mappings of virtual pages
+    struct Past { uint64_t page; uint8_t epoch; } past[64];              // see nvn2_used_past
+    uint8_t epoch;                                                       // see pdirect_nvn2_release_idle
+    struct Leaving { uint64_t guest, size; PdirectFence after; } *leaving; uint32_t leavings, leaving_cap; // no longer looked up; the host hears of it after that fence
     uint32_t changes;                                                    // counts what can change the answer of nvn2_gpu
     uint32_t wrote[4096];                                                // `writes` at the last one, by MiB of address: a quick no
     uint16_t recent[256];                                                // by address: the range that the last look-up there found
 } Memory;
 const Range *nvn2_range(const Memory *m, uint64_t guest);
 uint64_t nvn2_physical(const Memory *m, uint64_t guest);                 // of a virtual address its page's; else guest itself. 0: unmapped
+void nvn2_wrote(Memory *m, uint64_t guest, uint64_t size);                 // the GPU writes there: those pages stay
+void nvn2_leave(PdirectNvn2 *n, uint64_t guest, uint64_t size);           // tells the host of the pages in there that left and whose fence has passed
 void *nvn2_cpu(const Memory *m, uint64_t guest, uint64_t size);          // NULL if not all of it is there in one piece
 int nvn2_copy_out(const Memory *m, uint64_t guest, void *to, uint64_t size);   // pieces and holes allowed; holes are 0
 void nvn2_copy_in(const Memory *m, uint64_t guest, const void *from, uint64_t size);   // what falls into holes is lost
@@ -78,7 +83,7 @@ typedef struct Image {
     uint64_t stored, stored_bytes;                                       // tex.mem, tex.L.size
     uint32_t seen_write, checked;                                        // last CPU write it holds; submission of the last check
     uint8_t bytes;                                                       // of an element here: key.bytes, but BC1's 8 for an ASTC texture without alpha
-    uint8_t mirrored, htile_fresh, htile_cleared, released, gpu_wrote, dead, told, back, asleep, direct, unwatched, doubt; uint32_t place, slept_moves;   // direct: no virtual address; gpu_wrote: since the last upload; back: in PdirectNvn2.back; unwatched: see pdirect_nvn2_list_watched
+    uint8_t mirrored, htile_fresh, htile_cleared, released, gpu_wrote, dead, told, back, asleep, direct, unwatched, doubt; uint32_t place, slept_moves, trim_idle;   // direct: no virtual address; gpu_wrote: since the last upload; back: in PdirectNvn2.back; unwatched: see pdirect_nvn2_list_watched
     PdirectNvn2Tex tex;                                                  // the newest texture object
     PdirectSurface s;
     PdirectMem mem;
@@ -192,6 +197,7 @@ struct PdirectNvn2 {
     const void *const *logs; uint32_t log_left; const void *op_at, *op_back[8]; int op_depth;   // where the recording is: op_back: after the calls under way
     uint32_t swept;                                                      // the bucket whose old images go next
     uint32_t sparse_failed, page_failed; uint8_t lacking;                // submissions: no memory for a sparse image, for a page; lacking: some image lacks one
+    struct Gone { uint64_t addr; uint32_t at; } gone[1024];              // images that pdirect_nvn2_trim_images dropped
     uint64_t starved_bytes; uint32_t starved;                            // the smallest image there was no memory for lately, and the submission when that was; 0: none
     uint64_t image_low; uint32_t grew;                                   // bytes of images at the least since they last grew much; the submission when they did
     struct { PdirectShaderCode code; PdirectPipeline p; int ok; } copy[3]; // copy.c
@@ -201,7 +207,7 @@ struct PdirectNvn2 {
     uint8_t *scratch[4]; uint64_t scratch_size[4];
     // recode.c
     struct Untile *later; uint32_t laters, later_cap;                    // pieces of textures that still lie as the game has them
-    PdirectMem stage[256]; uint32_t stages; uint64_t stage_used;         // what the CPU hands over to the GPU's copies
+    PdirectMem stage[256]; uint32_t stages, stage_failed; uint64_t stage_used, stage_refused;   // what the CPU hands over to the GPU's copies; the submission after one without memory for it, and how much that was
     struct { PdirectShaderCode code; PdirectPipeline p; } recode[3]; int recode_state;
     PdirectMem rgba, astc_tables; Recode *job; uint32_t jobs, job_cap;
     Queue *queue[8]; uint32_t queues; State *s;
@@ -244,6 +250,7 @@ void nvn2_span(PdirectNvn2 *n, int kind, uint32_t w, uint32_t h, uint64_t id); /
 void nvn2_span_pass(PdirectNvn2 *n);
 void nvn2_forget(PdirectNvn2 *n);                                        // the GPU's registers hold nothing of ours
 void nvn2_state_defaults(State *s);
+void nvn2_used_past(PdirectNvn2 *n, const Buffer *b);                    // what a shader may read behind it counts as used, too
 void nvn2_resolve_buffer(PdirectNvn2 *n, Buffer *b);
 void *nvn2_table(PdirectNvn2 *n, uint32_t bytes, uint32_t align, uint64_t *gpu); // in the part's table memory
 void nvn2_draw(PdirectNvn2 *n, const PdirectNvn2OpDraw *d);

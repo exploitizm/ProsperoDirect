@@ -284,6 +284,7 @@ static int bind_stage(PdirectNvn2 *n, PdirectStage hw, const Shader *sh, uint32_
                 // Reads may go past what was bound: a global load knows no size, and games bind 256 bytes and read a record for
                 // each instance. In a pool that the GPU gets piece by piece (PDIRECT_NVN2_MAP_LAZY) those bytes must be there, too.
                 if (b.gpu && !sh->storage[i].written && b.left < READ_PAST) nvn2_gpu(n, b.addr, READ_PAST, &b.left);
+                nvn2_used_past(n, &b);
                 const uint32_t lead = b.gpu & 15;
                 uint32_t *v = (uint32_t *)(void *)(t + sh->storage[i].at);
                 if (!b.gpu) { memset(v, 0, 16); continue; }

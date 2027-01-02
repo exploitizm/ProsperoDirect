@@ -113,7 +113,9 @@ int plat_open(char *err, size_t errn) {
 }
 void plat_close(void) {}
 uint32_t plat_split;                                                 // no effect here: tests/host/test_mem.c tests the pieces
+uint32_t host_refuse, host_refused;                                  // tests: the system has no memory left; how often it said so
 int plat_map(uint64_t size, int low, PdirectMem *out, uint64_t *phys) {
+    if (host_refuse) return host_refused++, 0;
     const uint64_t room = (size + UNIT - 1) / UNIT * UNIT;
     if (!size || size % 65536 || !(*phys = host_phys_take(size))) return 0;
     const uint64_t gpu = va_take(&windows[!!low], room);             // the console's windows

@@ -11,7 +11,9 @@ typedef struct {
     int (*take)(void *ctx, uint64_t *phys, uint64_t size, uint64_t align);      // at *phys if that is still free, else anywhere; 0: no
     void (*give)(void *ctx, uint64_t phys, uint64_t size);
     void *ctx;
+    int (*any)(void *ctx, uint64_t *phys, uint64_t size, uint64_t align);       // one piece of that size, wherever there is one; 0: none
 } PiecesOps;
+typedef struct { uint64_t too_large; uint32_t skip; } PiecesTried;
 typedef struct { Piece at[PIECES]; uint32_t used, spare; } Pieces;
 
 static inline void pieces_give(Pieces *l, const PiecesOps *o, uint64_t handle) {
@@ -49,4 +51,16 @@ static inline uint64_t pieces_take(Pieces *l, const PiecesOps *o, uint64_t size,
     }
     pieces_give(l, o, PIECES_HANDLE | first);
     return 0;
+}
+// In one piece if there is one, else in several, if it need not be whole. *phys: an address or a handle. 0: not enough.
+// After hours the free memory is in small pieces, and a request for a large one fails at once with a gigabyte free. That answer takes
+// longer than all the rest, so for a while after one, requests of that size are not tried whole.
+static inline int pieces_get(Pieces *l, const PiecesOps *o, PiecesTried *t, uint64_t size, int whole, uint64_t unit, uint64_t grain, uint64_t *phys) {
+    const int split = !whole && size > grain;
+    if (split && t->skip && size >= t->too_large) t->skip--;
+    else {
+        if (o->any(o->ctx, phys, size, size < unit ? grain : unit) || (size == unit && !whole && o->any(o->ctx, phys, size, grain))) return 1;
+        if (split) t->too_large = size, t->skip = 256;
+    }
+    return split && (*phys = pieces_take(l, o, size, unit, grain)) != 0;
 }

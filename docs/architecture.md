@@ -130,6 +130,8 @@ Each was found with one game but is described by what the game does:
   clock in those places makes the GPU look several times slower: a game then draws at half its resolution and skips work. With
   `PdirectNvn2Host.time_report` the caller writes them; `pdirect_nvn2_ended` says when a submission ended on the GPU.
 - **`copy_uniforms`.** Uniform blocks that the game rewrites without waiting for the GPU are copied when they are bound.
+  A port that records a submission well after the game made it finds the next frame's values there already. With `PdirectNvn2Host.uniform_bytes` it hands over
+  the bytes it kept at the submit; where it has none, memory counts (`test_kept`).
 - **`gpu_upload`.** Texels are unpacked by a compute shader before the first draw that reads them, not by the CPU. A hash of the storage tells whether anything changed. It is taken when the storage is written again or the GPU first draws into the image, not when a texture is first seen: a scene brings hundreds at once.
 - **`astc_bc1`.** ASTC textures without alpha become BC1, others BC7. Small ones stay exact.
 - **`drop_pages`.** Sparse pages whose memory was mapped to a newer texture are let go, a few before each submission. Without it, scenes that are left keep their memory.
@@ -280,9 +282,14 @@ A variant that is missing is reported; nothing is compiled on the console.
   mapping of that size took 3 to 4 ms once memory was cut into many pieces, up to 75 ms a submission. 0 keeps none.
 - **A mapping need not be one piece of memory.** After hours of streaming, direct memory is free only in small pieces, and a request for
   16 MiB fails with a gigabyte free. The console's side then builds the mapping from several pieces (`src/platform/pieces.h`), the largest
-  first. Only the low heap and what sparse pages show must be whole.
+  first. Only the low heap must be whole. 2 MiB, the most frequent size, is asked for whole first: a whole, aligned page takes no unit of the GPU's page tables.
+  In a third Knockout Tour rally of mkw-pit-stop with four players 184 MiB were counted free, the largest piece 1 MiB. While 2 MiB still had to be whole, each such
+  request failed after 8 ms, and the game stood still for up to 9 s (`split_2mib`). A submission without memory for its copies asks once (`test_stage_starved`).
 - When the game itself finds no memory, its glue calls `pdirect_nvn2_low_memory`: empty slabs go back at once, and for the next 64 submissions images that were
   not used for 40 are dropped, as long as the game's memory still has their texels (`test_low_memory`).
+- A port need not wait for that. `pdirect_nvn2_trim_images` drops textures that were unused for so many submissions, the longest unused first and only as many bytes as asked
+  for. `pdirect_nvn2_release_idle` lets go of memory in a `PDIRECT_NVN2_MAP_LAZY` pool that nothing looked up during the last few calls and the GPU never wrote; the callback
+  `guest_idle` says when the host may pack it or give it back.
 - No memory for a sparse image: what was made of it goes back, and the next try is 20 submissions later. No memory for its pages: those blocks read as zero, the system is
   asked once a submission, and after 20 submissions all missing pages are looked up again (`test_sparse_starved`). Its small levels may lie in memory made of several pieces (`sparse_pieces`).
 - **A texture without memory reads as 0.** The adapter clears its heap entry. The old entry would go on naming an image that is freed

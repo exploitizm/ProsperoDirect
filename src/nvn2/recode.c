@@ -14,7 +14,10 @@ enum { STAGE = 2 << 20, TEXELS = 8 << 20, AT_ONCE = 128 };
 void *nvn2_stage(PdirectNvn2 *n, uint64_t bytes, uint64_t *gpu) {
     bytes = (bytes + 255) & ~255ull;
     if (!n->stages || n->stage_used + bytes > n->stage[n->stages - 1].size) {
-        if (n->stages == sizeof n->stage / sizeof *n->stage || pdirect_mem_alloc(n->d, PDIRECT_HEAP_MAIN, bytes > STAGE ? bytes : STAGE, 256, &n->stage[n->stages])) return NULL;
+        const uint64_t size = bytes > STAGE ? bytes : STAGE;
+        if (n->stages == sizeof n->stage / sizeof *n->stage) return NULL;
+        if (n->stage_failed == n->submission + 1 && size >= n->stage_refused) return NULL;   // a submission may ask a thousand times, and a failure costs milliseconds
+        if (pdirect_mem_alloc(n->d, PDIRECT_HEAP_MAIN, size, 256, &n->stage[n->stages])) return n->stage_failed = n->submission + 1, n->stage_refused = size, NULL;
         n->stages++, n->stage_used = 0;
     }
     const PdirectMem *m = &n->stage[n->stages - 1];

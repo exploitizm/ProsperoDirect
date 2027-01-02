@@ -212,9 +212,35 @@ static void pp_give(void *ctx, uint64_t phys, uint64_t size) {
     (void)ctx;
     for (uint64_t i = phys >> 16; i < (phys + size) >> 16; i++) CHECK(pp_used[i], "page %" PRIu64 " was not taken", i), pp_used[i] = 0, pp_free++;
 }
+static int pp_asked;
+static int pp_any(void *ctx, uint64_t *phys, uint64_t size, uint64_t align) {
+    uint64_t at, most;
+    pp_asked++;
+    return pp_look(ctx, align, &at, &most) && most >= size && pp_take(ctx, &at, size, align) ? *phys = at, 1 : 0;
+}
+// Issue 119 of mkw-pit-stop: 184 MiB were free, the largest piece 1 MiB, and every request for 2 MiB failed, at 2 ms a call.
+static void split_2mib(void) {
+    static Pieces l;
+    static const PiecesOps ops = {pp_look, pp_take, pp_give, NULL, pp_any};
+    const uint64_t unit = 2u << 20;
+    PiecesTried tried = {0};
+    uint64_t held[256], phys;
+    int n = 0;
+    pp_race = 0, pp_free = 0;
+    for (int i = 0; i < PP; i++) pp_free += !(pp_used[i] = i % 17 == 16);              // pieces of 1 MiB
+    const int all = pp_free;
+    while (n < 256 && pieces_get(&l, &ops, &tried, unit, 0, unit, 65536, &held[n])) n++;
+    CHECK(n == all / 32, "%d times 2 MiB out of %d MiB in pieces of 1 MiB", n, all / 16);
+    CHECK(pp_asked <= 4, "one piece of 2 MiB was asked for %d times", pp_asked);
+    for (int i = 0; i < n; i++) CHECK(held[i] & PIECES_HANDLE, "the handle"), pieces_give(&l, &ops, held[i]);
+    CHECK(pp_free == all && !pieces_get(&l, &ops, &tried, unit, 1, unit, 65536, &phys) && pp_free == all, "what must be whole is not made of pieces");
+    memset(pp_used, 0, sizeof pp_used), pp_free = PP, tried = (PiecesTried){0};
+    CHECK(pieces_get(&l, &ops, &tried, unit, 0, unit, 65536, &phys) && !(phys & PIECES_HANDLE) && !(phys % unit), "whole where there is room");
+    pp_give(NULL, phys, unit);
+}
 static void split(void) {
     static Pieces l;
-    static const PiecesOps ops = {pp_look, pp_take, pp_give, NULL};
+    static const PiecesOps ops = {pp_look, pp_take, pp_give, NULL, pp_any};
     enum { HELD = 40 };
     uint64_t held[HELD] = {0}, bytes[HELD] = {0};
     int failures = 0, many = 0;
@@ -581,7 +607,7 @@ int main(int argc, char **argv) {
     const char *what = argc > 1 ? argv[1] : "unit";
     if (argc > 3) seed ^= (uint64_t)atol(argv[2]) * 0xbf58476d1ce4e5b9ull;
     const uint32_t ops = argc > 3 ? (uint32_t)atol(argv[3]) : 100000;
-    if (!strcmp(what, "unit")) ranges(), basics(), split(), sparse_basics(), sparse_pieces();
+    if (!strcmp(what, "unit")) ranges(), basics(), split(), split_2mib(), sparse_basics(), sparse_pieces();
     else if (!strcmp(what, "stress")) stress(ops);
     else if (!strcmp(what, "sparse")) sparse_stress(ops, argc > 2 && atol(argv[2]) % 2 == 0);
     else if (!strcmp(what, "device")) submits(), device();

@@ -43,6 +43,8 @@ int nvn2_is_mirrored(const PdirectNvn2 *n, const PdirectNvn2Tex *t, const Pdirec
     return t->d.samples <= 1 && t->d.target != PDIRECT_NVN2_TARGET_BUFFER && !f->is_depth && !f->is_stencil;
 }
 
+enum { REMADE = 2000 };                                                  // submissions after which a trimmed image is no longer missed
+static struct Gone *gone_at(PdirectNvn2 *n, uint64_t addr) { return &n->gone[(addr >> 9 ^ addr >> 21) % (sizeof n->gone / sizeof *n->gone)]; }
 static int wait_idle(PdirectNvn2 *n) {                                   // 0: the GPU hangs, and nothing it uses may be touched
     const uint64_t start = nvn2_now();
     const PdirectResult r = n->last.value ? pdirect_fence_wait(n->d, n->last, n->error == PDIRECT_ERR_TIMEOUT ? 0 : n->wait_ms) : PDIRECT_OK;
@@ -759,6 +761,8 @@ static Image *create(PdirectNvn2 *n, const PdirectNvn2Tex *t, const ImageKey *k,
             return spare(n, im), NULL;
         }
         im->gpu = im->mem.gpu;
+        const struct Gone *g = gone_at(n, im->key.addr);
+        if (g->addr == im->key.addr && g->addr && n->submission - g->at < REMADE) n->st.remade++;
         const Block b = nvn2_block(t->d.format);
         const int filled = im->mirrored && (nvn2_recodes(n, im, f) || nvn2_takes_rows(n, im, f, &b)), later = !filled && !im->mirrored && nvn2_zero_later(n, im);
         if (!filled && !later) memset(im->mem.cpu, 0, im->s.bytes);
@@ -1042,6 +1046,33 @@ void nvn2_images_sweep(PdirectNvn2 *n) {
             *at = im->next, drop(n, im);
         }
     }
+}
+uint64_t pdirect_nvn2_trim_images(PdirectNvn2 *n, uint32_t idle, uint64_t most, uint64_t *eligible) {
+    uint64_t all = 0, went = 0;
+    uint32_t count = 0;
+    Image **list = n->c || !n->images ? NULL : malloc(n->images * sizeof *list);
+    for (uint32_t k = 0; list && k < n->image_cap; k++)
+        for (Image *im = n->image[k]; im && count < n->images; im = im->next) {
+            im->trim_idle = n->submission - im->checked;
+            if (im->sparse || im->gpu_wrote || !im->mirrored || im->trim_idle < (idle ? idle : 1)) continue;
+            all += im->mem.size, list[count++] = im;
+        }
+    for (uint32_t gap = count / 2; gap; gap /= 2)                        // the longest unused first. The console's library has no qsort
+        for (uint32_t i = gap; i < count; i++) {
+            Image *im = list[i];
+            uint32_t j = i;
+            for (; j >= gap && list[j - gap]->trim_idle < im->trim_idle; j -= gap) list[j] = list[j - gap];
+            list[j] = im;
+        }
+    for (uint32_t i = 0; i < count && went < most; i++) {
+        Image *im = list[i];
+        *gone_at(n, im->key.addr) = (struct Gone){im->key.addr, n->submission};
+        went += im->mem.size, n->st.trimmed++, n->st.trimmed_bytes += im->mem.size;
+        unlink_image(n, im), drop(n, im);
+    }
+    free(list);
+    if (eligible) *eligible = all;
+    return went;
 }
 void nvn2_images_unmap(PdirectNvn2 *n, uint64_t guest, uint64_t size) {
     for (uint32_t k = 0; k < n->image_cap; k++)
